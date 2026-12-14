@@ -1,0 +1,176 @@
+{
+  "version": "1.0",
+  "crs": "EPSG:32647",
+  "width": 437,
+  "height": 825,
+  "dx": 2000.0,
+  "dy": -2000.0,
+  "origin_x": 327670.4,
+  "origin_y_top": 2268201.8,
+  "n_valid_cells": 276317,
+  "bbox_wgs84": {
+    "lat_min": 5.60332,
+    "lat_max": 20.39996,
+    "lon_min": 97.40006,
+    "lon_max": 105.59986
+  },
+  "regions": {
+    "1": {
+      "key": "north",
+      "label_th": "ภาคเหนือ"
+    },
+    "2": {
+      "key": "northeast",
+      "label_th": "ภาคตะวันออกเฉียงเหนือ"
+    },
+    "3": {
+      "key": "central",
+      "label_th": "ภาคกลางและตะวันตก"
+    },
+    "4": {
+      "key": "east",
+      "label_th": "ภาคตะวันออก"
+    },
+    "5": {
+      "key": "south",
+      "label_th": "ภาคใต้"
+    }
+  },
+  "aqi_pm25": {
+    "thresholds": [
+      0.0,
+      15.0,
+      25.0,
+      37.5,
+      75.0,
+      1000.0
+    ],
+    "names_en": [
+      "Very Good",
+      "Good",
+      "Moderate",
+      "Unhealthy for Sensitive Groups",
+      "Hazardous"
+    ],
+    "names_th": [
+      "ดีมาก",
+      "ดี",
+      "ปานกลาง",
+      "เริ่มมีผลกระทบต่อสุขภาพ",
+      "มีผลกระทบต่อสุขภาพ"
+    ],
+    "colors_hex": [
+      "#00b0f0",
+      "#92d050",
+      "#ffff00",
+      "#ff7c00",
+      "#ff0000"
+    ]
+  },
+  "topo_pack_channels": [
+    {
+      "index": 0,
+      "name": "elevation_m",
+      "model": "static_topo",
+      "quantile": null,
+      "unit": "m",
+      "dtype": "uint16",
+      "scale": 10.0,
+      "offset": -100.0,
+      "nodata": 65535,
+      "byte_offset": 0,
+      "byte_length": 721050
+    },
+    {
+      "index": 1,
+      "name": "tpi_index",
+      "model": "static_topo",
+      "quantile": null,
+      "unit": "m",
+      "dtype": "uint16",
+      "scale": 10.0,
+      "offset": -1000.0,
+      "nodata": 65535,
+      "byte_offset": 721050,
+      "byte_length": 721050
+    },
+    {
+      "index": 2,
+      "name": "slope_deg",
+      "model": "static_topo",
+      "quantile": null,
+      "unit": "deg",
+      "dtype": "uint16",
+      "scale": 100.0,
+      "offset": 0.0,
+      "nodata": 65535,
+      "byte_offset": 1442100,
+      "byte_length": 721050
+    },
+    {
+      "index": 3,
+      "name": "aspect_sin",
+      "model": "static_topo",
+      "quantile": null,
+      "unit": "ratio",
+      "dtype": "uint16",
+      "scale": 10000.0,
+      "offset": -1.0,
+      "nodata": 65535,
+      "byte_offset": 2163150,
+      "byte_length": 721050
+    },
+    {
+      "index": 4,
+      "name": "aspect_cos",
+      "model": "static_topo",
+      "quantile": null,
+      "unit": "ratio",
+      "dtype": "uint16",
+      "scale": 10000.0,
+      "offset": -1.0,
+      "nodata": 65535,
+      "byte_offset": 2884200,
+      "byte_length": 721050
+    },
+    {
+      "index": 5,
+      "name": "elevation_std",
+      "model": "static_topo",
+      "quantile": null,
+      "unit": "m",
+      "dtype": "uint16",
+      "scale": 100.0,
+      "offset": 0.0,
+      "nodata": 65535,
+      "byte_offset": 3605250,
+      "byte_length": 721050
+    },
+    {
+      "index": 6,
+      "name": "relief_m",
+      "model": "static_topo",
+      "quantile": null,
+      "unit": "m",
+      "dtype": "uint16",
+      "scale": 10.0,
+      "offset": 0.0,
+      "nodata": 65535,
+      "byte_offset": 4326300,
+      "byte_length": 721050
+    },
+    {
+      "index": 7,
+      "name": "dist_coast_km",
+      "model": "static_topo",
+      "quantile": null,
+      "unit": "km",
+      "dtype": "uint16",
+      "scale": 10.0,
+      "offset": 0.0,
+      "nodata": 65535,
+      "byte_offset": 5047350,
+      "byte_length": 721050
+    }
+  ]
+}
