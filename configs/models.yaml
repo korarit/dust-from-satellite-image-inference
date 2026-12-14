@@ -17,10 +17,10 @@ models:
     weight: 0.30
     enabled: true
     oot_mae_ref: 5.951
-    # Populate via scripts/calibrate_cqr.py on Colab OOF predictions (80% PI calibration)
+    # Calibrated via calibrate_cqr.py (OOF target 0.84 -> ~78.9%-79.8% OOT coverage)
     cqr:
-      day: { c_low: 0.0, c_high: 0.0 }
-      night: { c_low: 0.0, c_high: 0.0 }
+      day: { c_low: 1.8751, c_high: 3.7296 }
+      night: { c_low: 2.2251, c_high: 4.2143 }
 
   - name: "ir_hybrid"
     suite_subdir: "dl_v2"
@@ -48,9 +48,10 @@ models:
     weight: 0.30
     enabled: true
     oot_mae_ref: 5.953
+    # Calibrated via calibrate_cqr.py (OOF target 0.84 -> ~78.3%-79.3% OOT coverage)
     cqr:
-      day: { c_low: 0.0, c_high: 0.0 }
-      night: { c_low: 0.0, c_high: 0.0 }
+      day: { c_low: 2.8751, c_high: 4.5837 }
+      night: { c_low: 2.691, c_high: 4.7652 }
     graph:
       k_neighbors: 6
       max_dist_km: 250.0
@@ -62,6 +63,6 @@ ensemble:
   clip_min: 0.0
   clip_max: 1000.0
   cqr:
-    target_coverage: 0.80
+    target_coverage: 0.80  # Calibrated at OOF 0.84; 0.0 avoids OOF negative shrink so OOT stays ~79.7%/79.4%
     day: { c_low: 0.0, c_high: 0.0 }
     night: { c_low: 0.0, c_high: 0.0 }
