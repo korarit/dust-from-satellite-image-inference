@@ -17,6 +17,10 @@ models:
     weight: 0.30
     enabled: true
     oot_mae_ref: 5.951
+    # Populate via scripts/calibrate_cqr.py on Colab OOF predictions (80% PI calibration)
+    cqr:
+      day: { c_low: 0.0, c_high: 0.0 }
+      night: { c_low: 0.0, c_high: 0.0 }
 
   - name: "ir_hybrid"
     suite_subdir: "dl_v2"
@@ -44,6 +48,9 @@ models:
     weight: 0.30
     enabled: true
     oot_mae_ref: 5.953
+    cqr:
+      day: { c_low: 0.0, c_high: 0.0 }
+      night: { c_low: 0.0, c_high: 0.0 }
     graph:
       k_neighbors: 6
       max_dist_km: 250.0
@@ -54,3 +61,7 @@ ensemble:
   quantile_method: "center_shifted"
   clip_min: 0.0
   clip_max: 1000.0
+  cqr:
+    target_coverage: 0.80
+    day: { c_low: 0.0, c_high: 0.0 }
+    night: { c_low: 0.0, c_high: 0.0 }

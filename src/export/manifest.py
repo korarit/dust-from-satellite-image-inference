@@ -20,6 +20,7 @@ def build_models_registry(models_cfg: Dict[str, Any]) -> Dict[str, Any]:
             "configured_weight": float(m.get("weight", 0.0)),
             "enabled": bool(m.get("enabled", True)),
             "oot_mae_ref_2026_12_9": m.get("oot_mae_ref"),
+            "cqr": m.get("cqr"),
         })
     return {
         "schema_version": "1.0",
@@ -81,6 +82,7 @@ def build_latest_manifest(
     models_config_sha256: Optional[str] = None,
     retention_days: int = 7,
     now_utc: Optional[pd.Timestamp] = None,
+    cqr_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Builds the atomic `v1/latest/manifest.json` pointer updated last on R2."""
     prev = existing_manifest or {}
@@ -123,4 +125,5 @@ def build_latest_manifest(
         "history_grid_index": history_grid_index,
         "overlay_bounds_wgs84": overlay_bounds or prev.get("overlay_bounds_wgs84"),
         "national_kpis": national_summary or prev.get("national_kpis"),
+        "cqr_calibration": cqr_info if cqr_info is not None else prev.get("cqr_calibration"),
     }

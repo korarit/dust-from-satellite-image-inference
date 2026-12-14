@@ -35,7 +35,7 @@ from src.export.station_outputs import (
 from src.features.pipeline import DYN_FEATURE_COLUMNS, assemble_and_cache_snapshot
 from src.features.ring_buffer import LocalRingBuffer
 from src.geo_constants import TOPO_SOLAR_COLUMNS
-from src.inference.ensemble import blend_predictions
+from src.inference.ensemble import apply_cqr_to_preds, blend_predictions, resolve_cqr_margins
 from src.inference.onnx_runner import (
     discover_model_manifest,
     resolve_regime,
@@ -176,6 +176,7 @@ def run_pipeline(
     ecmwf_fetched_utc: Optional[str] = None
     regime_summary: Optional[str] = None
     active_weights: Dict[str, float] = {}
+    cqr_info: Optional[Dict[str, Any]] = None
 
     if mode in ("all", "grid_only"):
         h_cfg = p_cfg["himawari"]
@@ -270,8 +271,13 @@ def run_pipeline(
                 [master_df[c].to_numpy(dtype=np.float32) for c in TOPO_SOLAR_COLUMNS]
             ).astype(np.float32)
 
+            ens_cfg = m_cfg.get("ensemble", {})
+            clip_min = float(ens_cfg.get("clip_min", 0.0))
+            clip_max = float(ens_cfg.get("clip_max", 1000.0))
+
             used_regimes: List[str] = []
             model_cfg_map: Dict[str, Dict[str, Any]] = {}
+            cqr_models_used: Dict[str, Dict[str, float]] = {}
             for m_name, m_spec, regime, manifest_path in resolved_models:
                 logger.info("Running ONNX model=%s (regime=%s)...", m_name, regime)
                 nbr_lags = (m_spec.get("graph") or {}).get("nbr_lag_hours")
@@ -288,6 +294,10 @@ def run_pipeline(
                     intra_op_threads=int(m_cfg.get("intra_op_threads", 4)),
                     inter_op_threads=int(m_cfg.get("inter_op_threads", 1)),
                 )
+                c_low, c_high = resolve_cqr_margins(m_spec.get("cqr"), regime=regime)
+                if c_low != 0.0 or c_high != 0.0:
+                    preds = apply_cqr_to_preds(preds, c_low=c_low, c_high=c_high, clip_min=clip_min, clip_max=clip_max)
+                    cqr_models_used[m_name] = {"c_low": round(c_low, 4), "c_high": round(c_high, 4)}
                 per_model_preds[m_name] = preds
                 model_cfg_map[m_name] = m_spec
                 used_regimes.append(f"{m_name}:{regime}")
@@ -296,14 +306,32 @@ def run_pipeline(
             gc.collect()
 
             regime_summary = ",".join(used_regimes)
-            ens_cfg = m_cfg.get("ensemble", {})
+            rt_cfg = p_cfg["runtime"]
+            ens_regime = resolve_regime(
+                cycle_utc,
+                routing="day_night",
+                tz=rt_cfg["timezone"],
+                day_start_hour=int(rt_cfg["day_start_hour"]),
+                day_end_hour=int(rt_cfg["day_end_hour"]),
+            )
+            ens_cqr_cfg = ens_cfg.get("cqr")
+            ec_low, ec_high = resolve_cqr_margins(ens_cqr_cfg, regime=ens_regime)
             ensemble_preds, active_weights = blend_predictions(
                 per_model_preds,
                 model_cfg_map,
                 quantile_method=str(ens_cfg.get("quantile_method", "center_shifted")),
-                clip_min=float(ens_cfg.get("clip_min", 0.0)),
-                clip_max=float(ens_cfg.get("clip_max", 1000.0)),
+                clip_min=clip_min,
+                clip_max=clip_max,
+                ensemble_cqr=ens_cqr_cfg,
+                regime=ens_regime,
             )
+            cqr_info: Optional[Dict[str, Any]] = {
+                "enabled": bool(cqr_models_used or ec_low != 0.0 or ec_high != 0.0),
+                "target_coverage": float((ens_cqr_cfg or {}).get("target_coverage", 0.80)),
+                "regime": ens_regime,
+                "ensemble": {"c_low": round(ec_low, 4), "c_high": round(ec_high, 4)},
+                "models": cqr_models_used,
+            }
 
             grid_row = master_df["grid_row"].to_numpy(dtype=np.int32)
             grid_col = master_df["grid_col"].to_numpy(dtype=np.int32)
@@ -420,6 +448,7 @@ def run_pipeline(
             existing_manifest=existing_manifest,
             models_config_sha256=models_sha,
             retention_days=int(r2_cfg["r2"].get("retention_days", 7)),
+            cqr_info=cqr_info,
         )
         r2.put_json(keys["latest_manifest"], manifest, cache_control=cc["latest"], compress=False)
         logger.info("Published atomic manifest -> %s", keys["latest_manifest"])

@@ -372,3 +372,73 @@ def test_configured_models_resolve_day_and_night():
     assert all(r[2] == "day" for r in day_res)
     assert {r[0] for r in night_res} == expected
     assert all(r[2] == "night" for r in night_res)
+
+
+def test_runtime_cqr_calibration_and_non_crossing():
+    import yaml
+    from src.export.manifest import build_latest_manifest
+    from src.inference.ensemble import apply_cqr_to_preds, blend_predictions, resolve_cqr_margins
+
+    cfg_path = PROJECT_ROOT / "configs" / "models.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["ensemble"]["cqr"]["target_coverage"] == 0.80
+    assert resolve_cqr_margins(cfg["ensemble"]["cqr"], "day") == (0.0, 0.0)
+
+    # Verify positive, negative (shrink), and non-crossing clamping + clipping in apply_cqr_to_preds
+    raw = {
+        "p10": np.array([10.0, 2.0, 50.0], dtype=np.float32),
+        "p50": np.array([14.0, 4.0, 52.0], dtype=np.float32),
+        "p90": np.array([18.0, 8.0, 999.0], dtype=np.float32),
+    }
+    expanded = apply_cqr_to_preds(raw, c_low=4.0, c_high=5.0, clip_min=0.0, clip_max=1000.0)
+    assert np.allclose(expanded["p10"], [6.0, 0.0, 46.0])
+    assert np.allclose(expanded["p90"], [23.0, 13.0, 1000.0])
+    assert np.all(expanded["p10"] <= expanded["p50"]) and np.all(expanded["p50"] <= expanded["p90"])
+
+    # Large negative c must clamp at p50 without crossing p10 > p50 or p90 < p50
+    shrunk = apply_cqr_to_preds(raw, c_low=-10.0, c_high=-10.0, clip_min=0.0, clip_max=1000.0)
+    assert np.allclose(shrunk["p10"], shrunk["p50"])
+    assert np.allclose(shrunk["p90"], [14.0, 4.0, 989.0])
+    assert np.all(shrunk["p10"] <= shrunk["p50"]) and np.all(shrunk["p50"] <= shrunk["p90"])
+
+    # Verify blend_predictions applies ensemble CQR margins cleanly per regime
+    model_cqr_cfg = {"day": {"c_low": 3.0, "c_high": 4.0}, "night": {"c_low": 1.0, "c_high": 2.0}}
+    pin_cqr = apply_cqr_to_preds(raw, *resolve_cqr_margins(model_cqr_cfg, "day"))
+    ens_cqr_cfg = {"target_coverage": 0.80, "day": {"c_low": 2.0, "c_high": 3.0}, "night": {"c_low": 0.0, "c_high": 0.0}}
+    ens_out, weights_used = blend_predictions(
+        {"ir_pinball": pin_cqr, "ir_hybrid": {"p50": np.array([14.0, 4.0, 52.0], dtype=np.float32)}},
+        {"ir_pinball": {"weight": 0.6}, "ir_hybrid": {"weight": 0.4}},
+        ensemble_cqr=ens_cqr_cfg,
+        regime="day",
+    )
+    assert weights_used == {"ir_pinball": 0.6, "ir_hybrid": 0.4}
+    assert np.allclose(ens_out["p10"], [5.0, 0.0, 45.0])
+    assert np.allclose(ens_out["p90"], [25.0, 15.0, 1000.0])
+    assert np.all(ens_out["p10"] <= ens_out["p50"]) and np.all(ens_out["p50"] <= ens_out["p90"])
+
+    manifest = build_latest_manifest(
+        r2_keys={
+            "meta_grid_spec": "v1/meta/grid_spec.json",
+            "meta_models_registry": "v1/meta/models_registry.json",
+            "meta_admin_grid_map": "v1/meta/admin_grid_map.json",
+            "latest_grid_pack": "v1/latest/grid_pack.bin.gz",
+            "latest_overlay_png": "v1/latest/overlay.png",
+            "latest_admin_summary": "v1/latest/admin_summary.json",
+            "latest_ecmwf": "v1/latest/ecmwf_025deg.json.gz",
+            "stations_latest": "v1/stations/latest.json",
+            "stations_history_7d": "v1/stations/history_7d.json.gz",
+        },
+        grid_ts_utc=pd.Timestamp("2026-12-14T12:00:00Z"),
+        station_ts_utc="2026-12-14T12:00:00Z",
+        ecmwf_fetched_utc="2026-12-14T12:00:00Z",
+        regime_used="day",
+        active_weights=weights_used,
+        grid_channels=[],
+        history_channels=[],
+        overlay_bounds=None,
+        national_summary=None,
+        history_grid_key=None,
+        cqr_info={"target_coverage": 0.80, "ensemble_applied": {"c_low": 2.0, "c_high": 3.0}},
+    )
+    assert manifest["cqr_calibration"]["target_coverage"] == 0.80
+    assert manifest["cqr_calibration"]["ensemble_applied"]["c_high"] == 3.0
