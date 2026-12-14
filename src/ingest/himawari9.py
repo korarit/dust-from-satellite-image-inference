@@ -7,6 +7,7 @@ import logging
 import shutil
 import tempfile
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -339,19 +340,27 @@ def fetch_himawari_snapshot(
             cycle_utc.isoformat(), len(dat_files), len(tasks), t_dl,
         )
         t_dec0 = time.perf_counter()
-        scn = Scene(filenames=[str(p) for p in dat_files], reader="ahi_hsd")
-        scn.load(list(bands))
-
-        local_rows, local_cols, (r0, r1, c0, c1) = _resolve_pixel_mapping(
-            scn, bands[0], chosen_sat, tuple(segs), grid_lats, grid_lons
-        )
-
         out: Dict[str, np.ndarray] = {}
         cropped_bands: Dict[str, np.ndarray] = {}
-        for b in bands:
-            crop = _clean_bt(scn[b][r0:r1, c0:c1].values)
-            cropped_bands[b] = crop
-            out[f"bt_{b.lower()}"] = crop[local_rows, local_cols].astype(np.float32)
+        with warnings.catch_warnings():
+            # Satpy Planck BT calibration evaluates np.log() over low-radiance/space pixels
+            # inside Dask tasks before _clean_bt() filters invalid pixels to NaN.
+            warnings.filterwarnings(
+                "ignore",
+                message="invalid value encountered in log",
+                category=RuntimeWarning,
+            )
+            scn = Scene(filenames=[str(p) for p in dat_files], reader="ahi_hsd")
+            scn.load(list(bands))
+
+            local_rows, local_cols, (r0, r1, c0, c1) = _resolve_pixel_mapping(
+                scn, bands[0], chosen_sat, tuple(segs), grid_lats, grid_lons
+            )
+
+            for b in bands:
+                crop = _clean_bt(scn[b][r0:r1, c0:c1].values)
+                cropped_bands[b] = crop
+                out[f"bt_{b.lower()}"] = crop[local_rows, local_cols].astype(np.float32)
 
         if "B13" in cropped_bands and "B15" in cropped_bands:
             textures = compute_vectorized_textures(
