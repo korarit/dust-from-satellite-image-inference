@@ -1,4 +1,4 @@
-"""Main 30-minute orchestration job: Air4Thai 7d + ECMWF + Himawari-9 + ONNX + R2 publish."""
+"""Main hourly orchestration job: Air4Thai 7d + ECMWF + Himawari-9 + ONNX + R2 publish."""
 
 from __future__ import annotations
 
@@ -188,6 +188,7 @@ def run_pipeline(
             bucket_h9=str(h_cfg.get("bucket_h9", "noaa-himawari9")),
             bucket_h8=str(h_cfg.get("bucket_h8", "noaa-himawari8")),
             region=str(h_cfg.get("region", "us-east-1")),
+            prefer_hourly=bool(h_cfg.get("prefer_hourly", False)),
         )
         if cycle_utc is None:
             logger.warning("No complete Himawari cycle found on S3 within lookback window.")
@@ -455,7 +456,7 @@ def run_pipeline(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run 30-min Dust Inference & Air4Thai R2 Pipeline")
+    parser = argparse.ArgumentParser(description="Run Hourly Dust Inference & Air4Thai R2 Pipeline")
     parser.add_argument("--mode", choices=["all", "air4thai_only", "grid_only"], default="all")
     parser.add_argument("--force-ecmwf", action="store_true")
     parser.add_argument("--force-grid", action="store_true")

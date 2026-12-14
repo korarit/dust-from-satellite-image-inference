@@ -103,29 +103,39 @@ def find_latest_available_cycle(
     bucket_h9: str = "noaa-himawari9",
     bucket_h8: str = "noaa-himawari8",
     region: str = "us-east-1",
+    prefer_hourly: bool = False,
 ) -> Optional[pd.Timestamp]:
-    """Finds newest 10-min Himawari cycle with all bands & segments complete (trying H09 then H08 fallback)."""
+    """
+    Finds newest 10-min Himawari cycle with all bands & segments complete (trying H09 then H08 fallback).
+    When `prefer_hourly=True`, prioritizes the current UTC `:00` scan (if within 40 min of cursor)
+    so inference timestamps stay aligned with Air4Thai hourly observations despite runner queue jitter.
+    """
     segs = segments or [3, 4, 5]
     now = pd.Timestamp.now(tz="UTC") if now_utc is None else pd.to_datetime(now_utc, utc=True)
     cursor = floor_to_10m(now - pd.Timedelta(minutes=min_delay_minutes))
     s3 = get_anon_s3(region=region)
 
+    candidates = [cursor - pd.Timedelta(minutes=10 * i) for i in range(max(1, lookback_cycles))]
+    if prefer_hourly:
+        hour_mark = cursor.floor("h")
+        if cursor != hour_mark and (cursor - hour_mark) <= pd.Timedelta(minutes=40):
+            candidates = [hour_mark] + [ts for ts in candidates if ts != hour_mark]
+
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for _ in range(max(1, lookback_cycles)):
-            for bucket, sat_id in get_bucket_candidates(cursor, bucket_h9=bucket_h9, bucket_h8=bucket_h8):
-                probe_keys = build_band_keys(cursor, "B13", segs, bucket=bucket, sat_id=sat_id)
+        for scan_ts in candidates:
+            for bucket, sat_id in get_bucket_candidates(scan_ts, bucket_h9=bucket_h9, bucket_h8=bucket_h8):
+                probe_keys = build_band_keys(scan_ts, "B13", segs, bucket=bucket, sat_id=sat_id)
                 if not all(_key_exists(s3, bucket, k) for k in probe_keys):
                     continue
                 other_keys = [
                     k
                     for b in bands
                     if b != "B13"
-                    for k in build_band_keys(cursor, b, segs, bucket=bucket, sat_id=sat_id)
+                    for k in build_band_keys(scan_ts, b, segs, bucket=bucket, sat_id=sat_id)
                 ]
                 if all(pool.map(lambda k: _key_exists(s3, bucket, k), other_keys)):
-                    logger.info("Found complete Himawari cycle: %s (%s/%s)", cursor.isoformat(), bucket, sat_id)
-                    return cursor
-            cursor -= pd.Timedelta(minutes=10)
+                    logger.info("Found complete Himawari cycle: %s (%s/%s)", scan_ts.isoformat(), bucket, sat_id)
+                    return scan_ts
     return None
 
 

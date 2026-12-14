@@ -1,4 +1,4 @@
-name: Dust Prediction Inference Pipeline (30m)
+name: Dust Prediction Inference Pipeline (Hourly)
 
 on:
   workflow_dispatch:

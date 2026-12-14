@@ -250,6 +250,24 @@ def test_himawari_incomplete_segments_fail_fast(tmp_path: Path):
             np.array([100.5]),
         )
 
+    # Verify prefer_hourly selects exact HH:00 UTC scan even when runner starts late (e.g. :28 past the hour)
+    late_now = pd.Timestamp("2026-12-14 08:28:00+00:00")
+    with patch("src.ingest.himawari9._key_exists", return_value=True):
+        picked_hourly = himawari9.find_latest_available_cycle(
+            now_utc=late_now, min_delay_minutes=15, prefer_hourly=True
+        )
+        assert picked_hourly == pd.Timestamp("2026-12-14 08:00:00+00:00")
+
+    # Falls back to 08:10 if 08:00 scan is incomplete on S3
+    def _missing_0800(s3_client, bucket, key):
+        return "/0800/" not in key
+
+    with patch("src.ingest.himawari9._key_exists", side_effect=_missing_0800):
+        picked_fallback = himawari9.find_latest_available_cycle(
+            now_utc=late_now, min_delay_minutes=15, prefer_hourly=True
+        )
+        assert picked_fallback == pd.Timestamp("2026-12-14 08:10:00+00:00")
+
 
 def test_cross_repo_physics_and_ring_buffer_parity(tmp_path: Path):
     """Verifies exact parity against dust-prediction-satelite PhysicsFallbackImputer & DirectionalWeatherEngine."""

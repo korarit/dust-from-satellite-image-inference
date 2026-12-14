@@ -44,6 +44,7 @@ himawari:
   segments: [3, 4, 5]
   lookback_search_cycles: 12
   min_delay_minutes: 15
+  prefer_hourly: true
 
 air4thai:
   live_url: "https://air4thai.com/forweb/getAQI_JSON.php"

@@ -1,6 +1,6 @@
 # Thailand PM2.5 Dust Prediction Inference (`dust-predtion-inference`)
 
-Production CPU-only ONNX inference & Air4Thai aggregation pipeline running on GitHub Actions (Public Repo, triggered every 30 minutes via `cron-job.org`) and publishing compact artifacts to Cloudflare R2 (7-day rolling retention).
+Production CPU-only ONNX inference & Air4Thai aggregation pipeline running on GitHub Actions (Public Repo, triggered hourly via `cron-job.org`) and publishing compact artifacts to Cloudflare R2 (7-day rolling retention).
 
 ## 1. Setup Checklist
 
@@ -26,8 +26,8 @@ Production CPU-only ONNX inference & Air4Thai aggregation pipeline running on Gi
    python -m src.jobs.bootstrap --hours-back 48 --backfill-days 7
    ```
 
-5. **Configure `cron-job.org` (Every 30 Minutes)**
-   Create a cron job (`*/30 * * * *`) triggering the main workflow **`.github/workflows/dust-pipeline.yml`**:
+5. **Configure `cron-job.org` (Hourly at `:20`)**
+   Create an hourly cron job (`20 * * * *`) triggering the main workflow **`.github/workflows/dust-pipeline.yml`** (minute `:20` ensures Himawari `:00 UTC` scan matches Air4Thai hourly observations cleanly):
    - **Method:** `POST`
    - **URL:** `https://api.github.com/repos/<OWNER>/<REPO>/actions/workflows/dust-pipeline.yml/dispatches`
    - **Headers:**
