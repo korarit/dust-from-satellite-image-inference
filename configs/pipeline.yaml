@@ -1,0 +1,68 @@
+bbox:
+  lat_min: 5.5
+  lat_max: 20.5
+  lon_min: 97.0
+  lon_max: 106.0
+
+openmeteo:
+  endpoint: "https://api.open-meteo.com/v1/forecast"
+  historical_endpoint: "https://historical-forecast-api.open-meteo.com/v1/forecast"
+  model: "ecmwf_ifs"
+  step_deg: 0.25
+  past_days: 2
+  forecast_days: 1
+  cache_ttl_hours: 3.0
+  max_coords_per_call: 900
+  timeout_sec: 30
+  max_retries: 4
+  request_delay_sec: 0.5
+  hourly_variables:
+    - "surface_pressure"
+    - "relative_humidity_2m"
+    - "temperature_2m"
+    - "dew_point_2m"
+    - "wind_speed_10m"
+    - "wind_direction_10m"
+    - "precipitation"
+    - "cloud_cover"
+    - "boundary_layer_height"
+  directional_weather:
+    exclusion_radius_km: 2.0
+    max_search_radius_km: 150.0
+    idw_power: 1.0
+
+himawari:
+  bucket_h9: "noaa-himawari9"
+  bucket_h8: "noaa-himawari8"
+  region: "us-east-1"
+  bands:
+    - "B07"
+    - "B10"
+    - "B11"
+    - "B13"
+    - "B15"
+  segments: [3, 4, 5]
+  lookback_search_cycles: 12
+  min_delay_minutes: 15
+
+air4thai:
+  live_url: "https://air4thai.com/forweb/getAQI_JSON.php"
+  history_url: "https://air4thai.com/forweb/getHistoryData.php"
+  history_days: 7
+  repair_lookback_hours: 48
+  timeout_sec: 20
+  history_concurrency: 4
+  request_delay_sec: 0.15
+
+sequence:
+  seq_len: 17
+  cadence_hours: 3.0
+  tolerance_hours: 1.47
+  ring_buffer_max_hours: 54
+
+runtime:
+  timezone: "Asia/Bangkok"
+  day_start_hour: 6
+  day_end_hour: 18
+  local_cache_dir: "cache"
+  local_models_dir: "models/onnx"

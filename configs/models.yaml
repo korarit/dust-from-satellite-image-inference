@@ -1,0 +1,56 @@
+pollutant: "pm25"
+provider: "Air4Thai"
+feature_set: "full_ecmwf"
+resolution: "2km"
+batch_size: 256
+intra_op_threads: 4
+inter_op_threads: 1
+quantize_scale: 10.0
+
+# Models matching exported ONNX bundles under models/onnx/<suite_subdir>/<pipeline>/<exp_dir>/
+models:
+  - name: "ir_pinball"
+    suite_subdir: "dl_v2"
+    pipeline_key: "ir_pinball"
+    routing: "day_night"
+    has_quantiles: true
+    weight: 0.30
+    enabled: true
+    oot_mae_ref: 5.951
+
+  - name: "ir_hybrid"
+    suite_subdir: "dl_v2"
+    pipeline_key: "ir_hybrid"
+    routing: "day_night"
+    has_quantiles: false
+    weight: 0.25
+    enabled: true
+    oot_mae_ref: 5.994
+
+  - name: "temporal_ir_net"
+    suite_subdir: "day_night_dl"
+    pipeline_key: "temporal_ir_net"
+    routing: "day_night"
+    has_quantiles: false
+    weight: 0.15
+    enabled: true
+    oot_mae_ref: 6.042
+
+  - name: "st_sat_gnn"
+    suite_subdir: "dl_v2"
+    pipeline_key: "st_sat_gnn"
+    routing: "day_night"
+    has_quantiles: true
+    weight: 0.30
+    enabled: true
+    oot_mae_ref: 5.953
+    graph:
+      k_neighbors: 6
+      max_dist_km: 250.0
+      min_dist_km: 5.0
+      nbr_lag_hours: [24.0, 12.0, 6.0, 0.0]
+
+ensemble:
+  quantile_method: "center_shifted"
+  clip_min: 0.0
+  clip_max: 1000.0

@@ -1,0 +1,26 @@
+r2:
+  endpoint_template: "https://{account_id}.r2.cloudflarestorage.com"
+  region: "auto"
+  public_prefix: "v1"
+  private_prefix: "internal"
+  retention_days: 7
+  cache_control:
+    meta: "public, max-age=604800"
+    latest: "public, max-age=180"
+    stations: "public, max-age=180"
+    history: "public, max-age=86400"
+
+keys:
+  meta_grid_spec: "v1/meta/grid_spec.json"
+  meta_models_registry: "v1/meta/models_registry.json"
+  meta_admin_grid_map: "v1/meta/admin_grid_map.bin.gz"
+  meta_topo_grid_pack: "v1/meta/topo_grid_pack.bin.gz"
+  latest_manifest: "v1/latest/manifest.json"
+  latest_grid_pack: "v1/latest/grid_pack.bin.gz"
+  latest_overlay_png: "v1/latest/overlay_3857.png"
+  latest_admin_summary: "v1/latest/admin_summary.json.gz"
+  latest_ecmwf: "v1/latest/ecmwf_025deg.json.gz"
+  stations_latest: "v1/stations/latest.json.gz"
+  stations_history_7d: "v1/stations/history_7d.json.gz"
+  history_grid_prefix: "v1/history/grid"
+  private_models_prefix: "internal/models/onnx"
