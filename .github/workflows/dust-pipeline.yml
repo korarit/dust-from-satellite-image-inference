@@ -1,0 +1,94 @@
+name: Dust Prediction Inference Pipeline (30m)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Pipeline execution mode"
+        type: choice
+        options: ["all", "air4thai_only", "grid_only"]
+        default: "all"
+      force_ecmwf:
+        description: "Force refresh Open-Meteo ECMWF cache"
+        type: boolean
+        default: false
+      force_grid:
+        description: "Force re-run ONNX grid inference even if satellite timestamp unchanged"
+        type: boolean
+        default: false
+      sync_meta:
+        description: "Force re-upload static metadata to R2"
+        type: boolean
+        default: false
+
+concurrency:
+  group: dust-prediction-inference-prod
+  cancel-in-progress: false
+
+jobs:
+  infer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore 48h Ring Buffer Cache
+        uses: actions/cache/restore@v4
+        with:
+          path: cache/ring_buffer
+          key: ring-buffer-${{ github.run_id }}
+          restore-keys: |
+            ring-buffer-
+
+      - name: Snapshot ring buffer state before run
+        id: ring_before
+        shell: bash
+        run: |
+          mkdir -p cache/ring_buffer
+          HASH=$(find cache/ring_buffer -maxdepth 1 -type f -printf '%f:%s\n' | sort | sha256sum | cut -d' ' -f1)
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Sync ONNX models from R2 fallback (only if missing from repo)
+        run: python -m src.jobs.sync_models
+
+      - name: Run Inference & Publish to Cloudflare R2
+        run: |
+          ARGS="--mode ${{ inputs.mode || 'all' }}"
+          if [ "${{ inputs.force_ecmwf }}" = "true" ]; then ARGS="$ARGS --force-ecmwf"; fi
+          if [ "${{ inputs.force_grid }}" = "true" ]; then ARGS="$ARGS --force-grid"; fi
+          if [ "${{ inputs.sync_meta }}" = "true" ]; then ARGS="$ARGS --sync-meta"; fi
+          python -m src.jobs.run_all $ARGS
+
+      - name: Check if ring buffer changed
+        id: ring_check
+        shell: bash
+        run: |
+          HASH=$(find cache/ring_buffer -maxdepth 1 -type f -printf '%f:%s\n' | sort | sha256sum | cut -d' ' -f1)
+          if [ "$HASH" != "${{ steps.ring_before.outputs.hash }}" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save 48h Ring Buffer Cache (only when updated)
+        if: steps.ring_check.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: cache/ring_buffer
+          key: ring-buffer-${{ github.run_id }}

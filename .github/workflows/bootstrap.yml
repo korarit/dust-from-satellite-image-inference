@@ -1,0 +1,74 @@
+name: Bootstrap History & 48h Ring Buffer
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours_back:
+        description: "Hours of Himawari+ECMWF history to populate in ring buffer"
+        type: string
+        default: "48"
+      backfill_days:
+        description: "Air4Thai hourly backfill days (1..30; R2 retention is 7)"
+        type: string
+        default: "7"
+      run_ring_buffer:
+        description: "Populate 48h ring buffer cache"
+        type: boolean
+        default: true
+      run_air4thai:
+        description: "Backfill Air4Thai history & upload to R2"
+        type: boolean
+        default: true
+      sync_meta:
+        description: "Force sync static metadata to R2"
+        type: boolean
+        default: true
+
+concurrency:
+  group: dust-prediction-inference-prod
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore & Save 48h Ring Buffer Cache
+        uses: actions/cache@v4
+        with:
+          path: cache/ring_buffer
+          key: ring-buffer-${{ github.run_id }}
+          restore-keys: |
+            ring-buffer-
+
+      - name: Run Bootstrap
+        run: |
+          if ! [[ "${{ inputs.hours_back }}" =~ ^[0-9]+$ ]] || [ "${{ inputs.hours_back }}" -lt 3 ] || [ "${{ inputs.hours_back }}" -gt 72 ]; then
+            echo "Invalid hours_back (must be 3..72)" && exit 1
+          fi
+          if ! [[ "${{ inputs.backfill_days }}" =~ ^[0-9]+$ ]] || [ "${{ inputs.backfill_days }}" -lt 1 ] || [ "${{ inputs.backfill_days }}" -gt 30 ]; then
+            echo "Invalid backfill_days (must be 1..30)" && exit 1
+          fi
+          ARGS="--hours-back ${{ inputs.hours_back }} --backfill-days ${{ inputs.backfill_days }}"
+          if [ "${{ inputs.run_ring_buffer }}" != "true" ]; then ARGS="$ARGS --skip-ring-buffer"; fi
+          if [ "${{ inputs.run_air4thai }}" != "true" ]; then ARGS="$ARGS --skip-air4thai"; fi
+          if [ "${{ inputs.sync_meta }}" != "true" ]; then ARGS="$ARGS --skip-meta"; fi
+          python -m src.jobs.bootstrap $ARGS
