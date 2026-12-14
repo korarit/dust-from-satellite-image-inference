@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Tuple
@@ -11,12 +12,15 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import requests
+import urllib3
 from urllib3.exceptions import InsecureRequestWarning
 
 from src.geo_constants import assign_thailand_region
 
 logger = logging.getLogger(__name__)
+_TLS_LOCK = threading.Lock()
 _SSL_WARNED = False
+_USE_INSECURE_TLS = False
 
 PM25_BOUNDS = (0.0, 500.0)
 PM10_BOUNDS = (0.0, 1000.0)
@@ -35,19 +39,32 @@ def _clean_numeric(val: Any, bounds: Tuple[float, float]) -> float:
 
 
 def _http_get_json(url: str, timeout: int = 20, params: Optional[Dict[str, Any]] = None) -> Any:
-    """Fetches JSON with standard TLS first, falling back gracefully on self-signed gov certs."""
-    global _SSL_WARNED
+    """
+    Fetches JSON with standard TLS first; once an SSLError is observed (e.g. incomplete
+    gov intermediate CA chain), caches verify=False for subsequent requests to avoid
+    repeating failed TLS handshakes across 180+ station calls.
+    """
+    global _SSL_WARNED, _USE_INSECURE_TLS
     headers = {"User-Agent": "DustPredictionInference/1.0"}
+    req_timeout = (min(10, int(timeout)), int(timeout))
+
+    if _USE_INSECURE_TLS:
+        resp = requests.get(url, params=params, headers=headers, timeout=req_timeout, verify=False)
+        resp.raise_for_status()
+        return resp.json()
+
     try:
-        resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+        resp = requests.get(url, params=params, headers=headers, timeout=req_timeout)
         resp.raise_for_status()
         return resp.json()
     except requests.exceptions.SSLError as exc:
-        if not _SSL_WARNED:
-            logger.warning("Air4Thai TLS verification failed (%s); falling back to verify=False.", exc)
-            _SSL_WARNED = True
-        requests.packages.urllib3.disable_warnings(category=InsecureRequestWarning)  # type: ignore[attr-defined]
-        resp = requests.get(url, params=params, headers=headers, timeout=timeout, verify=False)
+        with _TLS_LOCK:
+            if not _SSL_WARNED:
+                logger.warning("Air4Thai TLS verification failed (%s); falling back to verify=False for this run.", exc)
+                _SSL_WARNED = True
+            _USE_INSECURE_TLS = True
+            urllib3.disable_warnings(category=InsecureRequestWarning)
+        resp = requests.get(url, params=params, headers=headers, timeout=req_timeout, verify=False)
         resp.raise_for_status()
         return resp.json()
 
@@ -131,6 +148,28 @@ def fetch_station_history(
     delay_sec: float = 0.0,
 ) -> pd.DataFrame:
     """Fetches hourly PM2.5/PM10 history for one Air4Thai station across [start_date_ict, end_date_ict]."""
+    _, df, _ = _fetch_station_history_with_status(
+        station_id=station_id,
+        history_url=history_url,
+        start_date_ict=start_date_ict,
+        end_date_ict=end_date_ict,
+        timeout=timeout,
+        delay_sec=delay_sec,
+    )
+    return df
+
+
+_ORIG_FETCH_STATION_HISTORY = fetch_station_history
+
+
+def _fetch_station_history_with_status(
+    station_id: str,
+    history_url: str,
+    start_date_ict: str,
+    end_date_ict: str,
+    timeout: int = 20,
+    delay_sec: float = 0.0,
+) -> Tuple[str, pd.DataFrame, Optional[str]]:
     if delay_sec > 0:
         time.sleep(delay_sec)
     params = {
@@ -145,12 +184,11 @@ def fetch_station_history(
     try:
         data = _http_get_json(history_url, timeout=timeout, params=params)
     except Exception as exc:
-        logger.debug("Air4Thai history error for %s: %s", station_id, exc)
-        return pd.DataFrame()
+        return station_id, pd.DataFrame(), str(exc)
 
     stations = data.get("stations") or []
     if not stations:
-        return pd.DataFrame()
+        return station_id, pd.DataFrame(), None
     raw_rows = stations[0].get("data") or []
     records: List[Dict[str, Any]] = []
     for row in raw_rows:
@@ -172,7 +210,7 @@ def fetch_station_history(
             "pm25": pm25,
             "pm10": pm10,
         })
-    return pd.DataFrame(records)
+    return station_id, pd.DataFrame(records), None
 
 
 def history_json_to_dataframe(history_payload: Optional[Dict[str, Any]]) -> pd.DataFrame:
@@ -269,26 +307,54 @@ def sync_air4thai_7d(
     edate_ict = now_ict.strftime("%Y-%m-%d")
     fetched_frames: List[pd.DataFrame] = []
     if repair_ids:
+        t0 = time.perf_counter()
         max_workers = max(1, int(a4_cfg.get("history_concurrency", 4)))
         delay_sec = float(a4_cfg.get("request_delay_sec", 0.15))
         timeout = int(a4_cfg.get("timeout_sec", 20))
+        total_req = len(repair_ids)
+        done_cnt = 0
+        with_rows = 0
+        empty_cnt = 0
+        failed_errs: List[Tuple[str, str]] = []
+        total_rows = 0
+        log_every = max(10, min(25, total_req // 5 or 1))
+
+        def _worker(sid: str) -> Tuple[str, pd.DataFrame, Optional[str]]:
+            # Preserve testability if fetch_station_history is monkeypatched directly
+            if fetch_station_history is not _ORIG_FETCH_STATION_HISTORY:
+                try:
+                    return sid, fetch_station_history(sid, a4_cfg["history_url"], sdate_ict, edate_ict, timeout, delay_sec), None
+                except Exception as exc:
+                    return sid, pd.DataFrame(), str(exc)
+            return _fetch_station_history_with_status(sid, a4_cfg["history_url"], sdate_ict, edate_ict, timeout, delay_sec)
+
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [
-                pool.submit(
-                    fetch_station_history,
-                    sid,
-                    a4_cfg["history_url"],
-                    sdate_ict,
-                    edate_ict,
-                    timeout,
-                    delay_sec,
-                )
-                for sid in repair_ids
-            ]
+            futs = [pool.submit(_worker, sid) for sid in repair_ids]
             for fut in as_completed(futs):
-                df_h = fut.result()
-                if not df_h.empty:
+                sid, df_h, err = fut.result()
+                done_cnt += 1
+                if err is not None:
+                    failed_errs.append((sid, err))
+                elif df_h.empty:
+                    empty_cnt += 1
+                else:
+                    with_rows += 1
+                    total_rows += len(df_h)
                     fetched_frames.append(df_h)
+                if done_cnt % log_every == 0 and done_cnt < total_req:
+                    logger.info(
+                        "Air4Thai history progress: %d/%d (ok=%d, empty=%d, failed=%d, rows=%d, %.1fs)",
+                        done_cnt, total_req, with_rows, empty_cnt, len(failed_errs), total_rows, time.perf_counter() - t0,
+                    )
+
+        elapsed = time.perf_counter() - t0
+        logger.info(
+            "Air4Thai history done: %d/%d stations (ok=%d, empty=%d, failed=%d, rows=%d, %.1fs)",
+            done_cnt, total_req, with_rows, empty_cnt, len(failed_errs), total_rows, elapsed,
+        )
+        if failed_errs:
+            sample = "; ".join(f"{sid}: {msg}" for sid, msg in failed_errs[:5])
+            logger.warning("Air4Thai history failed on %d station(s): %s", len(failed_errs), sample)
 
     parts = [df for df in [existing_df, live_df[["station_id", "timestamp_utc", "pm25", "pm10"]] if not live_df.empty else pd.DataFrame(), *fetched_frames] if not df.empty]
     if not parts:

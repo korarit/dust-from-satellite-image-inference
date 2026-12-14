@@ -141,6 +141,29 @@ def test_air4thai_live_history_and_digest_detection():
         air4thai.sync_air4thai_7d(cfg_a4, cfg_a4["bbox"], existing_history_payload=seed_hist, now_utc=now_ref)
         assert [c.args[0] for c in mock_hist.call_args_list] == ["02t"]
 
+    # Verify _http_get_json caches TLS verify=False after first SSLError & logs failures cleanly
+    ok_resp = MagicMock()
+    ok_resp.json.return_value = {"stations": []}
+    import requests as req_mod
+    try:
+        air4thai._SSL_WARNED = False
+        air4thai._USE_INSECURE_TLS = False
+        with patch(
+            "src.ingest.air4thai.requests.get",
+            side_effect=[req_mod.exceptions.SSLError("bad ca"), ok_resp, ok_resp],
+        ) as mock_get:
+            air4thai._http_get_json("https://air4thai.test/live")
+            air4thai._http_get_json("https://air4thai.test/hist")
+            assert [c.kwargs.get("verify", True) for c in mock_get.call_args_list] == [True, False, False]
+    finally:
+        air4thai._SSL_WARNED = False
+        air4thai._USE_INSECURE_TLS = False
+
+    # Verify _fetch_station_history_with_status surfaces exception strings for summary logging
+    with patch("src.ingest.air4thai._http_get_json", side_effect=RuntimeError("timeout")):
+        sid, df_err, err_str = air4thai._fetch_station_history_with_status("02t", "https://air4thai.test/hist", "2026-12-14", "2026-12-14")
+        assert sid == "02t" and df_err.empty and "timeout" in (err_str or "")
+
 
 def test_openmeteo_wind_unit_ms_retry_and_stale_fallback(tmp_path: Path):
     bbox = {"lat_min": 5.5, "lat_max": 20.5, "lon_min": 97.0, "lon_max": 106.0}

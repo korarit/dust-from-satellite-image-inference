@@ -6,6 +6,7 @@ import bz2
 import logging
 import shutil
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -40,7 +41,13 @@ def get_anon_s3(region: str = "us-east-1") -> Any:
         _ANON_S3[region] = boto3.client(
             "s3",
             region_name=region,
-            config=Config(signature_version=UNSIGNED, max_pool_connections=32),
+            config=Config(
+                signature_version=UNSIGNED,
+                max_pool_connections=32,
+                connect_timeout=10,
+                read_timeout=30,
+                retries={"max_attempts": 3, "mode": "standard"},
+            ),
         )
     return _ANON_S3[region]
 
@@ -304,19 +311,34 @@ def fetch_himawari_snapshot(
             for k in build_band_keys(cycle_utc, b, segs, bucket=chosen_bucket, sat_id=chosen_sat)
         ]
 
+        t0 = time.perf_counter()
+        logger.info(
+            "Himawari %s (%s/%s): downloading %d segments (%d bands x %d segs)...",
+            cycle_utc.isoformat(), chosen_bucket, chosen_sat, len(tasks), len(bands), len(segs),
+        )
         dat_files: List[Path] = []
+        failed_dl = 0
         with ThreadPoolExecutor(max_workers=8) as pool:
             futs = [pool.submit(_download_decompress, bucket, key, tmp_dir, region) for bucket, key in tasks]
             for fut in as_completed(futs):
                 p = fut.result()
                 if p is not None:
                     dat_files.append(p)
+                else:
+                    failed_dl += 1
 
         if len(dat_files) != len(tasks):
             raise RuntimeError(
-                f"Incomplete Himawari download for {cycle_utc.isoformat()}: {len(dat_files)}/{len(tasks)} segments"
+                f"Incomplete Himawari download for {cycle_utc.isoformat()}: "
+                f"{len(dat_files)}/{len(tasks)} segments succeeded ({failed_dl} failed)"
             )
 
+        t_dl = time.perf_counter() - t0
+        logger.info(
+            "Himawari %s: downloaded %d/%d segments in %.1fs; decoding & computing textures...",
+            cycle_utc.isoformat(), len(dat_files), len(tasks), t_dl,
+        )
+        t_dec0 = time.perf_counter()
         scn = Scene(filenames=[str(p) for p in dat_files], reader="ahi_hsd")
         scn.load(list(bands))
 
@@ -337,6 +359,11 @@ def fetch_himawari_snapshot(
             )
             out.update(textures)
 
+        bt13_ok = float(np.mean(np.isfinite(out["bt_b13"])) * 100.0) if "bt_b13" in out else 0.0
+        logger.info(
+            "Himawari %s ready: %d cells (%.1f%% valid BT13), decode+texture %.1fs (total %.1fs)",
+            cycle_utc.isoformat(), len(grid_lats), bt13_ok, time.perf_counter() - t_dec0, time.perf_counter() - t0,
+        )
         return out
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

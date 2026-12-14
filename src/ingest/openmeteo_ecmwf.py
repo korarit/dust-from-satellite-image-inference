@@ -128,11 +128,13 @@ def fetch_ecmwf_full_bbox(
     )
     delay = float(om_cfg.get("request_delay_sec", 0.5))
 
+    t0 = time.perf_counter()
     lats, lons = generate_full_bbox_grid(bbox, step_deg=step_deg)
     n_pts = len(lats)
+    n_batches = (n_pts + max_coords - 1) // max_coords
     logger.info(
-        "Fetching Open-Meteo %s full bbox (step=%.2f deg, %d points, batch<=%d)",
-        model, step_deg, n_pts, max_coords,
+        "Fetching Open-Meteo %s full bbox (step=%.2f deg, %d points, %d batch(es) <=%d)",
+        model, step_deg, n_pts, n_batches, max_coords,
     )
 
     all_times: Optional[List[str]] = None
@@ -140,10 +142,11 @@ def fetch_ecmwf_full_bbox(
     out_lats = lats.astype(np.float32, copy=True)
     out_lons = lons.astype(np.float32, copy=True)
 
-    for start in range(0, n_pts, max_coords):
+    for b_idx, start in enumerate(range(0, n_pts, max_coords), start=1):
         if start > 0 and delay > 0:
             time.sleep(delay)
         end = min(start + max_coords, n_pts)
+        tb = time.perf_counter()
         items = _fetch_openmeteo_batch(
             endpoint=endpoint,
             lats=lats[start:end],
@@ -157,6 +160,7 @@ def fetch_ecmwf_full_bbox(
             timeout_sec=int(om_cfg.get("timeout_sec", 30)),
             max_retries=int(om_cfg.get("max_retries", 4)),
         )
+        logger.info("ECMWF batch %d/%d (%d pts) fetched in %.1fs", b_idx, n_batches, end - start, time.perf_counter() - tb)
         for j, obj in enumerate(items):
             idx = start + j
             out_lats[idx] = float(obj.get("latitude", lats[idx]))
@@ -180,6 +184,7 @@ def fetch_ecmwf_full_bbox(
 
     if not all_times:
         raise RuntimeError("Open-Meteo returned empty hourly timeline.")
+    logger.info("ECMWF full bbox ready: %d pts x %d hours in %.1fs", n_pts, len(all_times), time.perf_counter() - t0)
 
     rounded_vars: Dict[str, List[List[Optional[float]]]] = {}
     for v, mat in var_buffers.items():
