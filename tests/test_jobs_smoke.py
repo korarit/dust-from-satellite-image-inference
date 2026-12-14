@@ -210,6 +210,7 @@ def test_run_pipeline_end_to_end_and_skip_grid_preserves_preds(tmp_path: Path, m
     models_dir = tmp_path / "models" / "onnx" / "dl_v2" / "ir_pinball" / "exp_2km_full_ecmwf_Air4Thai_night_pm25"
     _create_smoke_onnx_bundle(models_dir, seq_len=17)
 
+    monkeypatch.setattr("src.config.load_dotenv_file", lambda *a, **kw: None)
     monkeypatch.setattr(run_all, "ASSETS_DIR", assets_dir)
     monkeypatch.setattr(run_all, "PROJECT_ROOT", tmp_path)
     for var in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"):
@@ -291,6 +292,7 @@ def test_run_bootstrap_standalone_and_cli_separation(tmp_path: Path, monkeypatch
         tmp_path, [ts_m6, ts_m3, ts_latest]
     )
 
+    monkeypatch.setattr("src.config.load_dotenv_file", lambda *a, **kw: None)
     monkeypatch.setattr(bootstrap, "ASSETS_DIR", assets_dir)
     monkeypatch.setattr(bootstrap, "PROJECT_ROOT", tmp_path)
     for var in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"):

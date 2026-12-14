@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -22,7 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.config import ASSETS_DIR, CONFIGS_DIR, load_all_configs, load_r2_credentials
+from src.config import ASSETS_DIR, CONFIGS_DIR, R2Credentials, load_all_configs, load_r2_credentials
 from src.export.manifest import build_latest_manifest, build_models_registry
 from src.export.station_outputs import (
     build_stations_history_7d_payload,
@@ -92,7 +93,7 @@ def run_bootstrap(
     keys = r2_cfg["keys"]
     cc = r2_cfg["r2"]["cache_control"]
 
-    creds = load_r2_credentials(r2_cfg)
+    creds = R2Credentials("", "", "", "", "") if dry_run_dir is not None else load_r2_credentials(r2_cfg)
     fallback_dir = dry_run_dir or (PROJECT_ROOT / "outputs" / "dry_run_r2" if not creds.is_configured else None)
     r2 = R2Storage(creds, local_fallback_dir=fallback_dir)
 
@@ -184,10 +185,18 @@ def run_bootstrap(
         cadence_h = float(p_cfg["sequence"]["cadence_hours"])
         n_slots = int(round(hours_back / cadence_h))
         slots = [latest_cycle - pd.Timedelta(hours=cadence_h * k) for k in range(n_slots, 0, -1)]
+        if slots:
+            logger.info(
+                "Bootstrap ring buffer: %d slots (%s -> %s)",
+                len(slots), slots[0].isoformat(), slots[-1].isoformat(),
+            )
+        t_rb = time.perf_counter()
+        added_cnt, cached_cnt, missing_cnt, failed_cnt = 0, 0, 0, 0
 
-        for ts in slots:
+        for idx, ts in enumerate(slots, start=1):
             if any(abs((ex - ts).total_seconds()) <= 2700.0 for ex in existing_snaps):
-                logger.info("Skipping already-cached bootstrap slot near %s", ts.isoformat())
+                cached_cnt += 1
+                logger.info("[%d/%d] Skipping already-cached slot near %s", idx, len(slots), ts.isoformat())
                 continue
             cycle = find_latest_available_cycle(
                 now_utc=ts + pd.Timedelta(minutes=15),
@@ -200,23 +209,36 @@ def run_bootstrap(
                 region=str(h_cfg.get("region", "us-east-1")),
             )
             if cycle is None:
-                logger.warning("Skipping missing historical Himawari slot near %s", ts.isoformat())
+                missing_cnt += 1
+                logger.warning("[%d/%d] Skipping missing historical Himawari slot near %s", idx, len(slots), ts.isoformat())
                 continue
 
-            sat_raw = fetch_himawari_snapshot(
-                cycle_utc=cycle,
-                grid_lats=grid_lats,
-                grid_lons=grid_lons,
-                bands=tuple(h_cfg["bands"]),
-                segments=list(h_cfg["segments"]),
-                bucket_h9=str(h_cfg.get("bucket_h9", "noaa-himawari9")),
-                bucket_h8=str(h_cfg.get("bucket_h8", "noaa-himawari8")),
-                region=str(h_cfg.get("region", "us-east-1")),
-            )
-            ecmwf_snap_df = extract_ecmwf_hourly_snapshot(ecmwf_payload, cycle)
-            assemble_and_cache_snapshot(cycle, sat_raw, ecmwf_snap_df, master_df, ring, p_cfg)
-            existing_snaps.append(cycle)
-            logger.info("Bootstrapped ring buffer slot: %s", cycle.isoformat())
+            try:
+                sat_raw = fetch_himawari_snapshot(
+                    cycle_utc=cycle,
+                    grid_lats=grid_lats,
+                    grid_lons=grid_lons,
+                    bands=tuple(h_cfg["bands"]),
+                    segments=list(h_cfg["segments"]),
+                    bucket_h9=str(h_cfg.get("bucket_h9", "noaa-himawari9")),
+                    bucket_h8=str(h_cfg.get("bucket_h8", "noaa-himawari8")),
+                    region=str(h_cfg.get("region", "us-east-1")),
+                )
+                ecmwf_snap_df = extract_ecmwf_hourly_snapshot(ecmwf_payload, cycle)
+                assemble_and_cache_snapshot(cycle, sat_raw, ecmwf_snap_df, master_df, ring, p_cfg)
+                existing_snaps.append(cycle)
+                added_cnt += 1
+                logger.info("[%d/%d] Bootstrapped slot: %s (elapsed %.1fs)", idx, len(slots), cycle.isoformat(), time.perf_counter() - t_rb)
+            except Exception as exc:
+                failed_cnt += 1
+                logger.warning("[%d/%d] Failed bootstrapping slot %s (%s); continuing.", idx, len(slots), cycle.isoformat(), exc)
+
+        logger.info(
+            "Bootstrap ring buffer complete: added=%d, cached=%d, missing=%d, failed=%d in %.1fs",
+            added_cnt, cached_cnt, missing_cnt, failed_cnt, time.perf_counter() - t_rb,
+        )
+        if added_cnt == 0 and cached_cnt == 0:
+            raise RuntimeError("Ring buffer bootstrap produced zero snapshots.")
 
 
 def main() -> None:

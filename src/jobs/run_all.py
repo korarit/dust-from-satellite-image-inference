@@ -18,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.config import ASSETS_DIR, CONFIGS_DIR, load_all_configs, load_r2_credentials
+from src.config import ASSETS_DIR, CONFIGS_DIR, R2Credentials, load_all_configs, load_r2_credentials
 from src.export.admin_summary import build_admin_summary
 from src.export.grid_outputs import (
     build_satellite_aux_channels,
@@ -128,7 +128,7 @@ def run_pipeline(
     keys = r2_cfg["keys"]
     cc = r2_cfg["r2"]["cache_control"]
 
-    creds = load_r2_credentials(r2_cfg)
+    creds = R2Credentials("", "", "", "", "") if dry_run_dir is not None else load_r2_credentials(r2_cfg)
     fallback_dir = dry_run_dir or (PROJECT_ROOT / "outputs" / "dry_run_r2" if not creds.is_configured else None)
     r2 = R2Storage(creds, local_fallback_dir=fallback_dir)
 
