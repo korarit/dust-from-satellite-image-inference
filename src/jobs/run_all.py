@@ -35,12 +35,9 @@ from src.export.station_outputs import (
 from src.features.pipeline import DYN_FEATURE_COLUMNS, assemble_and_cache_snapshot
 from src.features.ring_buffer import LocalRingBuffer
 from src.geo_constants import TOPO_SOLAR_COLUMNS
-from src.inference.ensemble import apply_cqr_to_preds, blend_predictions, resolve_cqr_margins
-from src.inference.onnx_runner import (
-    discover_model_manifest,
-    resolve_regime,
-    run_onnx_model_bundle,
-)
+from src.inference.cycle_runner import predict_cycle_from_sequence, resolve_active_manifests
+
+_resolve_active_manifests = resolve_active_manifests
 from src.ingest.air4thai import sync_air4thai_7d
 from src.ingest.himawari9 import fetch_himawari_snapshot, find_latest_available_cycle
 from src.ingest.openmeteo_ecmwf import extract_ecmwf_hourly_snapshot, load_or_refresh_ecmwf
@@ -70,48 +67,6 @@ def _load_static_assets() -> Tuple[pd.DataFrame, Dict[str, Any], Optional[Dict[s
         with np.load(graph_path, allow_pickle=False) as z:
             gnn_graph = {k: z[k] for k in z.files}
     return master_df, grid_spec, gnn_graph
-
-
-def _resolve_active_manifests(
-    cycle_utc: pd.Timestamp,
-    models_root: Path,
-    p_cfg: Dict[str, Any],
-    m_cfg: Dict[str, Any],
-) -> List[Tuple[str, Dict[str, Any], str, Path]]:
-    """Pre-resolves ONNX manifests so missing model bundles fail fast before S3/API ingestion."""
-    rt_cfg = p_cfg["runtime"]
-    pollutant = m_cfg.get("pollutant", "pm25")
-    provider = m_cfg.get("provider", "Air4Thai")
-    feature_set = m_cfg.get("feature_set", "full_ecmwf")
-    resolution = m_cfg.get("resolution", "2km")
-
-    resolved: List[Tuple[str, Dict[str, Any], str, Path]] = []
-    for m_spec in m_cfg.get("models", []):
-        if not m_spec.get("enabled", True):
-            continue
-        m_name = m_spec["name"]
-        regime = resolve_regime(
-            cycle_utc,
-            routing=m_spec["routing"],
-            tz=rt_cfg["timezone"],
-            day_start_hour=int(rt_cfg["day_start_hour"]),
-            day_end_hour=int(rt_cfg["day_end_hour"]),
-        )
-        manifest_path = discover_model_manifest(
-            models_root=models_root,
-            suite_subdir=m_spec["suite_subdir"],
-            pipeline_key=m_spec["pipeline_key"],
-            regime=regime,
-            pollutant=pollutant,
-            provider=provider,
-            feature_set=m_spec.get("feature_set", feature_set),
-            resolution=m_spec.get("resolution", resolution),
-        )
-        if manifest_path is None:
-            logger.warning("ONNX bundle not found for model=%s (regime=%s); skipping.", m_name, regime)
-            continue
-        resolved.append((m_name, m_spec, regime, manifest_path))
-    return resolved
 
 
 def run_pipeline(
@@ -196,7 +151,7 @@ def run_pipeline(
             logger.info("Himawari cycle %s already processed; skipping duplicate grid inference.", cycle_utc.isoformat())
         else:
             models_root = PROJECT_ROOT / p_cfg["runtime"]["local_models_dir"]
-            resolved_models = _resolve_active_manifests(cycle_utc, models_root, p_cfg, m_cfg)
+            resolved_models = resolve_active_manifests(cycle_utc, models_root, p_cfg, m_cfg)
             if not resolved_models:
                 raise RuntimeError(
                     f"Zero ONNX models found under {models_root}. Place ONNX bundles in models/onnx/ first."
@@ -272,67 +227,21 @@ def run_pipeline(
                 [master_df[c].to_numpy(dtype=np.float32) for c in TOPO_SOLAR_COLUMNS]
             ).astype(np.float32)
 
-            ens_cfg = m_cfg.get("ensemble", {})
-            clip_min = float(ens_cfg.get("clip_min", 0.0))
-            clip_max = float(ens_cfg.get("clip_max", 1000.0))
-
-            used_regimes: List[str] = []
-            model_cfg_map: Dict[str, Dict[str, Any]] = {}
-            cqr_models_used: Dict[str, Dict[str, float]] = {}
-            for m_name, m_spec, regime, manifest_path in resolved_models:
-                logger.info("Running ONNX model=%s (regime=%s)...", m_name, regime)
-                nbr_lags = (m_spec.get("graph") or {}).get("nbr_lag_hours")
-                preds = run_onnx_model_bundle(
-                    manifest_path=manifest_path,
+            ensemble_preds, per_model_preds, active_weights, regime_summary, cqr_info = (
+                predict_cycle_from_sequence(
+                    cycle_utc=cycle_utc,
                     seq_dyn_raw=seq_dyn_raw,
                     seq_mask=seq_mask,
-                    dyn_cols_order=DYN_FEATURE_COLUMNS,
                     stat_raw_all=stat_raw_all,
-                    stat_cols_order=TOPO_SOLAR_COLUMNS,
                     gnn_graph=gnn_graph,
-                    nbr_lag_hours_override=nbr_lags,
-                    batch_size=int(m_cfg.get("batch_size", 512)),
-                    intra_op_threads=int(m_cfg.get("intra_op_threads", 4)),
-                    inter_op_threads=int(m_cfg.get("inter_op_threads", 1)),
+                    resolved_models=resolved_models,
+                    p_cfg=p_cfg,
+                    m_cfg=m_cfg,
                 )
-                c_low, c_high = resolve_cqr_margins(m_spec.get("cqr"), regime=regime)
-                if c_low != 0.0 or c_high != 0.0:
-                    preds = apply_cqr_to_preds(preds, c_low=c_low, c_high=c_high, clip_min=clip_min, clip_max=clip_max)
-                    cqr_models_used[m_name] = {"c_low": round(c_low, 4), "c_high": round(c_high, 4)}
-                per_model_preds[m_name] = preds
-                model_cfg_map[m_name] = m_spec
-                used_regimes.append(f"{m_name}:{regime}")
+            )
 
             del seq_dyn_raw, seq_mask, stat_raw_all
             gc.collect()
-
-            regime_summary = ",".join(used_regimes)
-            rt_cfg = p_cfg["runtime"]
-            ens_regime = resolve_regime(
-                cycle_utc,
-                routing="day_night",
-                tz=rt_cfg["timezone"],
-                day_start_hour=int(rt_cfg["day_start_hour"]),
-                day_end_hour=int(rt_cfg["day_end_hour"]),
-            )
-            ens_cqr_cfg = ens_cfg.get("cqr")
-            ec_low, ec_high = resolve_cqr_margins(ens_cqr_cfg, regime=ens_regime)
-            ensemble_preds, active_weights = blend_predictions(
-                per_model_preds,
-                model_cfg_map,
-                quantile_method=str(ens_cfg.get("quantile_method", "center_shifted")),
-                clip_min=clip_min,
-                clip_max=clip_max,
-                ensemble_cqr=ens_cqr_cfg,
-                regime=ens_regime,
-            )
-            cqr_info: Optional[Dict[str, Any]] = {
-                "enabled": bool(cqr_models_used or ec_low != 0.0 or ec_high != 0.0),
-                "target_coverage": float((ens_cqr_cfg or {}).get("target_coverage", 0.80)),
-                "regime": ens_regime,
-                "ensemble": {"c_low": round(ec_low, 4), "c_high": round(ec_high, 4)},
-                "models": cqr_models_used,
-            }
 
             grid_row = master_df["grid_row"].to_numpy(dtype=np.int32)
             grid_col = master_df["grid_col"].to_numpy(dtype=np.int32)
@@ -419,7 +328,7 @@ def run_pipeline(
             )
             r2.put_json(keys["stations_history_7d"], hist_payload, cache_control=cc["stations"], compress=True)
     elif ensemble_preds is not None and grid_ts_utc is not None:
-        # In grid_only mode, refresh station predictions on existing latest payload without calling Air4Thai
+        # In grid_only mode or Air4Thai outage, refresh station predictions without dropping pred_history
         existing_latest = r2.get_json(keys["stations_latest"], compressed=True)
         if existing_latest:
             refreshed = refresh_stations_latest_predictions(
@@ -431,6 +340,29 @@ def run_pipeline(
                 grid_ts_utc=grid_ts_utc,
             )
             r2.put_json(keys["stations_latest"], refreshed, cache_control=cc["stations"], compress=True)
+            if not station_cell_map:
+                meta_rows = [
+                    {"station_id": st["station_id"], "lat": st["lat"], "lon": st["lon"]}
+                    for st in existing_latest.get("stations") or []
+                    if "station_id" in st and "lat" in st and "lon" in st
+                ]
+                if meta_rows:
+                    station_cell_map = match_stations_to_grid_cells(pd.DataFrame(meta_rows), master_df, grid_spec)
+        if station_cell_map:
+            existing_hist = existing_history_7d or r2.get_json(keys["stations_history_7d"], compressed=True)
+            if existing_hist:
+                from src.ingest.air4thai import history_json_to_dataframe
+                hist_df_fallback = history_json_to_dataframe(existing_hist)
+                hist_payload = build_stations_history_7d_payload(
+                    history_7d_df=hist_df_fallback,
+                    existing_payload=existing_hist,
+                    station_cell_map=station_cell_map,
+                    ensemble_preds=ensemble_preds,
+                    per_model_preds=per_model_preds,
+                    grid_ts_utc=grid_ts_utc,
+                    retention_days=int(r2_cfg["r2"].get("retention_days", 7)),
+                )
+                r2.put_json(keys["stations_history_7d"], hist_payload, cache_control=cc["stations"], compress=True)
 
     # 4. Atomic Commit Pointer Update
     if air4thai_ok or grid_ts_utc is not None:

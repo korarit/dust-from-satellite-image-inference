@@ -270,7 +270,7 @@ def build_stations_history_7d_payload(
     if not history_7d_df.empty:
         for sid, grp in history_7d_df.groupby("station_id", sort=True):
             g = grp.sort_values("timestamp_utc")
-            ts_secs = (pd.to_datetime(g["timestamp_utc"], utc=True).astype("int64") // 1_000_000_000).tolist()
+            ts_secs = [int(ts.timestamp()) for ts in pd.to_datetime(g["timestamp_utc"], utc=True)]
             pm25_vals = [None if np.isnan(v) else round(float(v), 1) for v in g["pm25"].to_numpy()]
             pm10_vals = [None if np.isnan(v) else round(float(v), 1) for v in g["pm10"].to_numpy()]
             stations_dict[str(sid)] = {

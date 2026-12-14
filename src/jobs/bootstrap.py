@@ -8,6 +8,7 @@ Dedicated Bootstrap Job (`python -m src.jobs.bootstrap`):
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import logging
@@ -30,9 +31,11 @@ from src.export.station_outputs import (
     build_stations_latest_payload,
     match_stations_to_grid_cells,
 )
-from src.features.pipeline import assemble_and_cache_snapshot
+from src.features.pipeline import DYN_FEATURE_COLUMNS, assemble_and_cache_snapshot
 from src.features.ring_buffer import LocalRingBuffer
-from src.ingest.air4thai import sync_air4thai_7d
+from src.geo_constants import TOPO_SOLAR_COLUMNS
+from src.inference.cycle_runner import predict_cycle_from_sequence, resolve_active_manifests
+from src.ingest.air4thai import history_json_to_dataframe, sync_air4thai_7d
 from src.ingest.himawari9 import fetch_himawari_snapshot, find_latest_available_cycle
 from src.ingest.openmeteo_ecmwf import extract_ecmwf_hourly_snapshot, fetch_ecmwf_full_bbox
 from src.storage.r2 import R2Storage
@@ -81,6 +84,7 @@ def sync_static_meta(
 def run_bootstrap(
     hours_back: int = 48,
     backfill_days: int = 7,
+    backfill_preds_hours: int = 0,
     run_ring_buffer: bool = True,
     run_air4thai: bool = True,
     sync_meta: bool = True,
@@ -110,6 +114,9 @@ def run_bootstrap(
 
     # 1. Air4Thai Historical Backfill
     latest_station_ts: Optional[str] = None
+    cell_map: Dict[str, int] = {}
+    hist_df = pd.DataFrame()
+    hist_payload: Optional[Dict[str, Any]] = None
     if run_air4thai:
         existing_hist = r2.get_json(keys["stations_history_7d"], compressed=True)
         existing_latest = r2.get_json(keys["stations_latest"], compressed=True)
@@ -155,6 +162,7 @@ def run_bootstrap(
             retention_days=int(r2_cfg["r2"].get("retention_days", 7)),
         )
         r2.put_json(keys["latest_manifest"], manifest, cache_control=cc["latest"], compress=False)
+        existing_manifest = manifest
 
     # 2. 48-hour Himawari + ECMWF Ring Buffer Bootstrap
     if run_ring_buffer:
@@ -240,11 +248,96 @@ def run_bootstrap(
         if added_cnt == 0 and cached_cnt == 0:
             raise RuntimeError("Ring buffer bootstrap produced zero snapshots.")
 
+    # 3. Historical Station Prediction Backfill (`pred_history` in stations/history_7d.json.gz)
+    if backfill_preds_hours > 0:
+        ring_dir = PROJECT_ROOT / p_cfg["runtime"]["local_cache_dir"] / "ring_buffer"
+        seq_cfg = p_cfg["sequence"]
+        eff_max_age = max(float(seq_cfg.get("ring_buffer_max_hours", 54)), float(hours_back) + 6.0)
+        ring = LocalRingBuffer(ring_dir, max_age_hours=eff_max_age)
+        snaps = ring.list_snapshots()
+        if not snaps:
+            logger.warning("Skipping pred_history backfill: ring buffer has no snapshots.")
+            return
+
+        if hist_payload is None:
+            hist_payload = r2.get_json(keys["stations_history_7d"], compressed=True) or {}
+        if hist_df.empty:
+            hist_df = history_json_to_dataframe(hist_payload)
+        if not cell_map:
+            existing_latest = r2.get_json(keys["stations_latest"], compressed=True) or {}
+            meta_rows = [
+                {"station_id": st["station_id"], "lat": st["lat"], "lon": st["lon"]}
+                for st in existing_latest.get("stations") or []
+                if "station_id" in st and "lat" in st and "lon" in st
+            ]
+            if meta_rows:
+                cell_map = match_stations_to_grid_cells(pd.DataFrame(meta_rows), master_df, grid_spec)
+        if not cell_map:
+            logger.warning("Skipping pred_history backfill: no station metadata available.")
+            return
+
+        gnn_graph: Optional[Dict[str, np.ndarray]] = None
+        graph_path = ASSETS_DIR / "gnn_anchor_graph.npz"
+        if graph_path.exists():
+            with np.load(graph_path, allow_pickle=False) as z:
+                gnn_graph = {k: z[k] for k in z.files}
+
+        stat_raw_all = np.column_stack(
+            [master_df[c].to_numpy(dtype=np.float32) for c in TOPO_SOLAR_COLUMNS]
+        ).astype(np.float32)
+        models_root = PROJECT_ROOT / p_cfg["runtime"]["local_models_dir"]
+        cutoff_ts = snaps[-1][0] - pd.Timedelta(hours=int(backfill_preds_hours))
+        target_snaps = [(ts, p) for ts, p in snaps if ts >= cutoff_ts]
+
+        updated_slots = 0
+        for idx, (snap_ts, snap_path) in enumerate(target_snaps, start=1):
+            resolved_models = resolve_active_manifests(snap_ts, models_root, p_cfg, m_cfg)
+            if not resolved_models:
+                logger.warning("No ONNX models resolved for %s; skipping pred_history slot.", snap_ts.isoformat())
+                continue
+            snap_feats = ring.load_snapshot_dict(snap_path, DYN_FEATURE_COLUMNS)
+            seq_dyn_raw, seq_mask, _ = ring.assemble_causal_sequence(
+                current_ts_utc=snap_ts,
+                current_features=snap_feats,
+                dyn_cols=DYN_FEATURE_COLUMNS,
+                seq_len=int(seq_cfg["seq_len"]),
+                cadence_hours=float(seq_cfg["cadence_hours"]),
+                tolerance_hours=float(seq_cfg["tolerance_hours"]),
+            )
+            ensemble_preds, per_model_preds, _, _, _ = predict_cycle_from_sequence(
+                cycle_utc=snap_ts,
+                seq_dyn_raw=seq_dyn_raw,
+                seq_mask=seq_mask,
+                stat_raw_all=stat_raw_all,
+                gnn_graph=gnn_graph,
+                resolved_models=resolved_models,
+                p_cfg=p_cfg,
+                m_cfg=m_cfg,
+            )
+            hist_payload = build_stations_history_7d_payload(
+                history_7d_df=hist_df,
+                existing_payload=hist_payload,
+                station_cell_map=cell_map,
+                ensemble_preds=ensemble_preds,
+                per_model_preds=per_model_preds,
+                grid_ts_utc=snap_ts,
+                retention_days=int(r2_cfg["r2"].get("retention_days", 7)),
+            )
+            updated_slots += 1
+            del snap_feats, seq_dyn_raw, seq_mask, ensemble_preds, per_model_preds
+            gc.collect()
+            logger.info("[%d/%d] Backfilled pred_history for %s", idx, len(target_snaps), snap_ts.isoformat())
+
+        if updated_slots > 0:
+            r2.put_json(keys["stations_history_7d"], hist_payload, cache_control=cc["stations"], compress=True)
+            logger.info("Published pred_history backfill (%d historical slots) -> %s", updated_slots, keys["stations_history_7d"])
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Standalone Bootstrap: Air4Thai Backfill + 48h Ring Buffer")
     parser.add_argument("--hours-back", type=int, default=48)
     parser.add_argument("--backfill-days", type=int, default=7)
+    parser.add_argument("--backfill-preds-hours", type=int, default=0)
     parser.add_argument("--skip-ring-buffer", action="store_true")
     parser.add_argument("--skip-air4thai", action="store_true")
     parser.add_argument("--skip-meta", action="store_true")
@@ -253,6 +346,7 @@ def main() -> None:
     run_bootstrap(
         hours_back=args.hours_back,
         backfill_days=args.backfill_days,
+        backfill_preds_hours=args.backfill_preds_hours,
         run_ring_buffer=not args.skip_ring_buffer,
         run_air4thai=not args.skip_air4thai,
         sync_meta=not args.skip_meta,

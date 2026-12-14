@@ -321,6 +321,24 @@ def test_run_bootstrap_standalone_and_cli_separation(tmp_path: Path, monkeypatch
     snap_files = sorted((tmp_path / "cache" / "ring_buffer").glob("snap_*.npz"))
     assert len(snap_files) == 2
 
+    # Backfill pred_history across cached ring-buffer slots (1 day slot + 1 night slot)
+    for reg in ("day", "night"):
+        _create_smoke_onnx_bundle(
+            tmp_path / "models" / "onnx" / "dl_v2" / "ir_pinball" / f"exp_2km_full_ecmwf_Air4Thai_{reg}_pm25",
+            seq_len=17,
+        )
+    bootstrap.run_bootstrap(
+        hours_back=6,
+        backfill_days=7,
+        backfill_preds_hours=6,
+        run_ring_buffer=False,
+        run_air4thai=False,
+        sync_meta=False,
+        dry_run_dir=r2_out,
+    )
+    hist_after = json.loads(gzip.decompress((r2_out / "v1/stations/history_7d.json.gz").read_bytes()).decode("utf-8"))
+    assert len(hist_after["pred_history"]["02t"]["ts"]) == 2
+
     # Confirm run_all CLI no longer accepts --backfill-days (kept strictly in bootstrap.py)
     monkeypatch.setattr(sys, "argv", ["run_all", "--backfill-days", "7"])
     with pytest.raises(SystemExit) as exc:

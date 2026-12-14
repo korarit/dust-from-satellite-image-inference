@@ -289,6 +289,10 @@ def test_onnx_inference_blending_and_r2_export(tmp_path: Path):
     hp = build_stations_history_7d_payload(hist_df, hp, cell_map, ens, per_model, ts_1450)
     hp = build_stations_history_7d_payload(hist_df, hp, cell_map, ens, per_model, ts_1520)
     assert len(hp["pred_history"]["02t"]["ts"]) == 2  # 14:00 and 15:00 only!
+    assert hp["stations"]["02t"]["ts"] == [
+        int(pd.Timestamp("2026-12-14 14:00:00+00:00").timestamp()),
+        int(pd.Timestamp("2026-12-14 15:00:00+00:00").timestamp()),
+    ]
     assert hp["model_eval_7d"]["ensemble"]["n_pairs"] == 2
 
     st_latest = build_stations_latest_payload(meta_df, live_df.iloc[1:], cell_map, master_df, ens, per_model, ts_1520)

@@ -224,11 +224,14 @@ def history_json_to_dataframe(history_payload: Optional[Dict[str, Any]]) -> pd.D
         pm25_list = st_data.get("pm25") or []
         pm10_list = st_data.get("pm10") or []
         for idx, ts_val in enumerate(ts_list):
+            ts_sec = int(ts_val)
+            if 0 < ts_sec < 100_000_000:
+                ts_sec *= 1000
             p25 = pm25_list[idx] if idx < len(pm25_list) else None
             p10 = pm10_list[idx] if idx < len(pm10_list) else None
             rows.append({
                 "station_id": sid,
-                "timestamp_utc": pd.Timestamp(int(ts_val), unit="s", tz="UTC"),
+                "timestamp_utc": pd.Timestamp(ts_sec, unit="s", tz="UTC"),
                 "pm25": float(p25) if p25 is not None else float("nan"),
                 "pm10": float(p10) if p10 is not None else float("nan"),
             })

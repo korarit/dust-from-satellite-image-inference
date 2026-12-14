@@ -194,6 +194,21 @@ class LocalRingBuffer:
         dt_h = (cur - past_ts).total_seconds() / 3600.0
         return snap, dt_h
 
+    def load_snapshot_dict(self, path: Path, dyn_cols: Sequence[str]) -> Dict[str, np.ndarray]:
+        """Dequantizes a cached `.npz` snapshot back into a `{col: float32_array}` dict."""
+        with np.load(path, allow_pickle=False) as z:
+            saved_cols = [str(c) for c in z["cols"].tolist()]
+            mat = _dequantize_columns(z["q_dyn"], z["vmin"], z["scale"]) if "q_dyn" in z else z["dyn"].astype(np.float32)
+        col_pos = {c: idx for idx, c in enumerate(saved_cols)}
+        n_cells = mat.shape[0]
+        out: Dict[str, np.ndarray] = {}
+        for c in dyn_cols:
+            if c in col_pos:
+                out[c] = mat[:, col_pos[c]].astype(np.float32, copy=False)
+            else:
+                out[c] = np.zeros(n_cells, dtype=np.float32)
+        return out
+
     def assemble_causal_sequence(
         self,
         current_ts_utc: pd.Timestamp,

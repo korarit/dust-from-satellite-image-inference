@@ -23,6 +23,10 @@ on:
         description: "Force sync static metadata to R2"
         type: boolean
         default: true
+      backfill_preds_hours:
+        description: "Hours of ring buffer history to backfill into station pred_history (0 to skip)"
+        type: string
+        default: "48"
 
 concurrency:
   group: dust-prediction-inference-prod
@@ -59,6 +63,9 @@ jobs:
           restore-keys: |
             ring-buffer-
 
+      - name: Sync ONNX models from R2 fallback (only if missing from repo)
+        run: python -m src.jobs.sync_models
+
       - name: Run Bootstrap
         run: |
           if ! [[ "${{ inputs.hours_back }}" =~ ^[0-9]+$ ]] || [ "${{ inputs.hours_back }}" -lt 3 ] || [ "${{ inputs.hours_back }}" -gt 72 ]; then
@@ -67,7 +74,10 @@ jobs:
           if ! [[ "${{ inputs.backfill_days }}" =~ ^[0-9]+$ ]] || [ "${{ inputs.backfill_days }}" -lt 1 ] || [ "${{ inputs.backfill_days }}" -gt 30 ]; then
             echo "Invalid backfill_days (must be 1..30)" && exit 1
           fi
-          ARGS="--hours-back ${{ inputs.hours_back }} --backfill-days ${{ inputs.backfill_days }}"
+          if ! [[ "${{ inputs.backfill_preds_hours }}" =~ ^[0-9]+$ ]] || [ "${{ inputs.backfill_preds_hours }}" -gt 72 ]; then
+            echo "Invalid backfill_preds_hours (must be 0..72)" && exit 1
+          fi
+          ARGS="--hours-back ${{ inputs.hours_back }} --backfill-days ${{ inputs.backfill_days }} --backfill-preds-hours ${{ inputs.backfill_preds_hours }}"
           if [ "${{ inputs.run_ring_buffer }}" != "true" ]; then ARGS="$ARGS --skip-ring-buffer"; fi
           if [ "${{ inputs.run_air4thai }}" != "true" ]; then ARGS="$ARGS --skip-air4thai"; fi
           if [ "${{ inputs.sync_meta }}" != "true" ]; then ARGS="$ARGS --skip-meta"; fi
