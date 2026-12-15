@@ -285,6 +285,11 @@ def run_bootstrap(
         stat_raw_all = np.column_stack(
             [master_df[c].to_numpy(dtype=np.float32) for c in TOPO_SOLAR_COLUMNS]
         ).astype(np.float32)
+        unique_station_cells = sorted(set(cell_map.values()))
+        target_idx_arr = np.asarray(unique_station_cells, dtype=np.int64)
+        cell_to_local_pos = {c: i for i, c in enumerate(unique_station_cells)}
+        local_cell_map = {sid: cell_to_local_pos[c] for sid, c in cell_map.items()}
+
         models_root = PROJECT_ROOT / p_cfg["runtime"]["local_models_dir"]
         cutoff_ts = snaps[-1][0] - pd.Timedelta(hours=int(backfill_preds_hours))
         target_snaps = [(ts, p) for ts, p in snaps if ts >= cutoff_ts]
@@ -313,11 +318,12 @@ def run_bootstrap(
                 resolved_models=resolved_models,
                 p_cfg=p_cfg,
                 m_cfg=m_cfg,
+                target_cell_indices=target_idx_arr,
             )
             hist_payload = build_stations_history_7d_payload(
                 history_7d_df=hist_df,
                 existing_payload=hist_payload,
-                station_cell_map=cell_map,
+                station_cell_map=local_cell_map,
                 ensemble_preds=ensemble_preds,
                 per_model_preds=per_model_preds,
                 grid_ts_utc=snap_ts,

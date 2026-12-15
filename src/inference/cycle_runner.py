@@ -68,6 +68,7 @@ def predict_cycle_from_sequence(
     resolved_models: List[Tuple[str, Dict[str, Any], str, Path]],
     p_cfg: Dict[str, Any],
     m_cfg: Dict[str, Any],
+    target_cell_indices: Optional[np.ndarray] = None,
 ) -> Tuple[
     Dict[str, np.ndarray],
     Dict[str, Dict[str, np.ndarray]],
@@ -100,6 +101,7 @@ def predict_cycle_from_sequence(
             batch_size=int(m_cfg.get("batch_size", 512)),
             intra_op_threads=int(m_cfg.get("intra_op_threads", 4)),
             inter_op_threads=int(m_cfg.get("inter_op_threads", 1)),
+            target_cell_indices=target_cell_indices,
         )
         c_low, c_high = resolve_cqr_margins(m_spec.get("cqr"), regime=regime)
         if c_low != 0.0 or c_high != 0.0:

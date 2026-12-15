@@ -145,10 +145,12 @@ def run_onnx_model_bundle(
     batch_size: int = 512,
     intra_op_threads: int = 4,
     inter_op_threads: int = 1,
+    target_cell_indices: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray]:
     """
     Runs all folds in `manifest_path` over `seq_dyn_raw` (N, T, C_dyn) on CPU ONNX Runtime,
-    scaling inside each batch to minimize RAM footprint.
+    scaling inside each batch to minimize RAM footprint. When `target_cell_indices` is set,
+    evaluates only those cells (while still reading full `anchor_cells` for GNN models).
     """
     with open(manifest_path, "r", encoding="utf-8") as f:
         manifest = json.load(f)
@@ -165,13 +167,20 @@ def run_onnx_model_bundle(
     if seq_dyn_raw.shape[1] != seq_len_expected and input_mode != "tabular":
         raise ValueError(f"Expected seq_len={seq_len_expected}, got {seq_dyn_raw.shape[1]}")
 
+    eval_idx = (
+        np.asarray(target_cell_indices, dtype=np.int64)
+        if target_cell_indices is not None
+        else np.arange(n_cells, dtype=np.int64)
+    )
+    n_eval = len(eval_idx)
+
     folds = manifest.get("folds", [])
     if not folds:
         raise ValueError(f"No folds listed in {manifest_path}")
 
     model_stat_cols = list(roles.get("static_cols", []))
     stat_idx = _resolve_col_indices(stat_cols_order, model_stat_cols) if model_stat_cols else np.empty(0, dtype=np.int64)
-    stat_sub_raw = stat_raw_all[:, stat_idx] if len(stat_idx) > 0 else np.zeros((n_cells, 0), dtype=np.float32)
+    stat_sub_raw = stat_raw_all[eval_idx][:, stat_idx] if len(stat_idx) > 0 else np.zeros((n_eval, 0), dtype=np.float32)
 
     model_dyn_cols = list(roles.get("dynamic_cols", []))
     dyn_idx = _resolve_col_indices(dyn_cols_order, model_dyn_cols) if model_dyn_cols else np.empty(0, dtype=np.int64)
@@ -211,12 +220,12 @@ def run_onnx_model_bundle(
             cont_cols = list(roles.get("continuous_cols", []))
             bin_cols = list(roles.get("binary_cols", []))
             cont_scaler = NumpyFoldScaler.from_manifest_dict(scalers["cont_scaler"]) if "cont_scaler" in scalers else None
-            latest_dyn = seq_dyn_raw[:, -1, :]
+            latest_dyn = seq_dyn_raw[eval_idx, -1, :]
             all_lookup = {c: latest_dyn[:, i] for i, c in enumerate(dyn_cols_order)}
             for i, c in enumerate(stat_cols_order):
-                all_lookup[c] = stat_raw_all[:, i]
-            x_cont_raw = np.column_stack([all_lookup[c] for c in cont_cols]).astype(np.float32) if cont_cols else np.zeros((n_cells, 0), dtype=np.float32)
-            x_bin_raw = np.column_stack([all_lookup[c] for c in bin_cols]).astype(np.float32) if bin_cols else np.zeros((n_cells, 0), dtype=np.float32)
+                all_lookup[c] = stat_raw_all[eval_idx, i]
+            x_cont_raw = np.column_stack([all_lookup[c] for c in cont_cols]).astype(np.float32) if cont_cols else np.zeros((n_eval, 0), dtype=np.float32)
+            x_bin_raw = np.column_stack([all_lookup[c] for c in bin_cols]).astype(np.float32) if bin_cols else np.zeros((n_eval, 0), dtype=np.float32)
             x_cont_all = cont_scaler.transform(x_cont_raw) if cont_scaler is not None else x_cont_raw
             x_bin_all = np.nan_to_num(x_bin_raw, nan=0.0).astype(np.float32)
         else:
@@ -226,7 +235,7 @@ def run_onnx_model_bundle(
                 if scalers.get("stat_scaler") and len(model_stat_cols) > 0
                 else None
             )
-            x_stat_all = stat_scaler.transform(stat_sub_raw) if stat_scaler is not None else np.zeros((n_cells, 0), dtype=np.float32)
+            x_stat_all = stat_scaler.transform(stat_sub_raw) if stat_scaler is not None else np.zeros((n_eval, 0), dtype=np.float32)
 
             if input_mode == "spatiotemporal_graph":
                 assert anchor_cells is not None and lag_slots is not None
@@ -236,8 +245,9 @@ def run_onnx_model_bundle(
                 anchor_scaled *= anchor_mask_lags[:, :, None]
 
         fold_raw_chunks: List[np.ndarray] = []
-        for start in range(0, n_cells, batch_size):
-            end = min(start + batch_size, n_cells)
+        for start in range(0, n_eval, batch_size):
+            end = min(start + batch_size, n_eval)
+            b_idx = eval_idx[start:end]
             feed: Dict[str, np.ndarray] = {}
 
             if input_mode == "tabular":
@@ -246,8 +256,8 @@ def run_onnx_model_bundle(
                 if "x_bin" in active_inputs:
                     feed["x_bin"] = x_bin_all[start:end]
             else:
-                b_dyn = dyn_scaler.transform(seq_dyn_raw[start:end][:, :, dyn_idx])
-                b_mask = seq_mask[start:end]
+                b_dyn = dyn_scaler.transform(seq_dyn_raw[b_idx][:, :, dyn_idx])
+                b_mask = seq_mask[b_idx]
                 b_dyn *= b_mask[:, :, None]
                 if "x_dyn" in active_inputs:
                     feed["x_dyn"] = b_dyn
@@ -258,9 +268,9 @@ def run_onnx_model_bundle(
 
                 if input_mode == "spatiotemporal_graph":
                     assert cell_nbr_pos is not None and cell_edge_feat is not None and cell_edge_valid is not None
-                    b_nbr_pos = cell_nbr_pos[start:end]
+                    b_nbr_pos = cell_nbr_pos[b_idx]
                     safe_pos = np.maximum(b_nbr_pos, 0)
-                    b_valid_edge = cell_edge_valid[start:end]
+                    b_valid_edge = cell_edge_valid[b_idx]
                     b_nbr_x = anchor_scaled[safe_pos] * b_valid_edge[:, :, None, None]
                     b_nbr_m = anchor_mask_lags[safe_pos] * b_valid_edge[:, :, None]
                     if "x_nbr" in active_inputs:
@@ -268,7 +278,7 @@ def run_onnx_model_bundle(
                     if "nbr_mask" in active_inputs:
                         feed["nbr_mask"] = b_nbr_m.astype(np.float32)
                     if "edge_feat" in active_inputs:
-                        feed["edge_feat"] = cell_edge_feat[start:end]
+                        feed["edge_feat"] = cell_edge_feat[b_idx]
 
             out_arr = sess.run([out_name], feed)[0]
             fold_raw_chunks.append(np.asarray(out_arr, dtype=np.float32))

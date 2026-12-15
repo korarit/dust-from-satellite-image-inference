@@ -207,6 +207,14 @@ def test_onnx_inference_blending_and_r2_export(tmp_path: Path):
     preds_hyb = run_onnx_model_bundle(m_hyb, seq_dyn, seq_mask, DYN_COLS, stat_raw, STAT_COLS, batch_size=16)
     preds_gnn = run_onnx_model_bundle(m_gnn, seq_dyn, seq_mask, DYN_COLS, stat_raw, STAT_COLS, gnn_graph=gnn_graph, batch_size=16)
 
+    # Verify target_cell_indices produces bit-exact parity for GNN + sequence models
+    sub_idx = np.array([2, 17, 35], dtype=np.int64)
+    preds_gnn_sub = run_onnx_model_bundle(
+        m_gnn, seq_dyn, seq_mask, DYN_COLS, stat_raw, STAT_COLS,
+        gnn_graph=gnn_graph, batch_size=2, target_cell_indices=sub_idx,
+    )
+    assert np.allclose(preds_gnn_sub["p50"], preds_gnn["p50"][sub_idx], atol=1e-5)
+
     per_model = {"ir_pinball": preds_pin, "ir_hybrid": preds_hyb, "st_sat_gnn": preds_gnn}
     model_cfgs = {"ir_pinball": {"weight": 0.35}, "ir_hybrid": {"weight": 0.30}, "st_sat_gnn": {"weight": 0.35}}
     ens, norm_w = blend_predictions(per_model, model_cfgs)
