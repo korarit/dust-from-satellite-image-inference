@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -163,7 +164,9 @@ def _build_ort_session(
     inter_op_threads: int = 1,
 ) -> ort.InferenceSession:
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = int(intra_op_threads)
+    n_cpu = os.cpu_count() or 1
+    req_intra = int(intra_op_threads)
+    opts.intra_op_num_threads = min(req_intra, n_cpu) if req_intra > 0 else n_cpu
     opts.inter_op_num_threads = int(inter_op_threads)
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     return ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
