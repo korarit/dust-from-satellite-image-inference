@@ -290,10 +290,11 @@ def test_run_bootstrap_standalone_and_cli_separation(tmp_path: Path, monkeypatch
     import pytest
 
     ts_latest = pd.Timestamp("2026-12-14 15:00:00+00:00")
-    ts_m6 = ts_latest - pd.Timedelta(hours=6)
     ts_m3 = ts_latest - pd.Timedelta(hours=3)
+    ts_m2 = ts_latest - pd.Timedelta(hours=2)
+    ts_m1 = ts_latest - pd.Timedelta(hours=1)
     assets_dir, fake_meta, fake_live, fake_hist, fake_ecmwf, fake_sat = _build_smoke_assets_and_fakes(
-        tmp_path, [ts_m6, ts_m3, ts_latest]
+        tmp_path, [ts_m3, ts_m2, ts_m1, ts_latest]
     )
 
     monkeypatch.setattr("src.config.load_dotenv_file", lambda *a, **kw: None)
@@ -305,12 +306,12 @@ def test_run_bootstrap_standalone_and_cli_separation(tmp_path: Path, monkeypatch
     r2_out = tmp_path / "r2_bootstrap"
     with (
         patch.object(bootstrap, "sync_air4thai_7d", return_value=(fake_meta, fake_live, fake_hist, True)),
-        patch.object(bootstrap, "find_latest_available_cycle", side_effect=[ts_latest, ts_m6, ts_m3]),
+        patch.object(bootstrap, "find_latest_available_cycle", side_effect=[ts_latest, ts_m3, ts_m2, ts_m1]),
         patch.object(bootstrap, "fetch_ecmwf_full_bbox", return_value=fake_ecmwf),
         patch.object(bootstrap, "load_or_refresh_firms", return_value=empty_firms_dataframe()),
         patch.object(bootstrap, "fetch_himawari_snapshot", return_value=fake_sat),
     ):
-        bootstrap.run_bootstrap(hours_back=6, backfill_days=7, dry_run_dir=r2_out)
+        bootstrap.run_bootstrap(hours_back=3, backfill_days=7, dry_run_dir=r2_out)
 
     for rel in (
         "v1/meta/grid_spec.json",
@@ -324,47 +325,47 @@ def test_run_bootstrap_standalone_and_cli_separation(tmp_path: Path, monkeypatch
         assert (r2_out / rel).exists(), f"Missing bootstrap R2 output: {rel}"
 
     snap_files = sorted((tmp_path / "cache" / "ring_buffer").glob("snap_*.npz"))
-    assert len(snap_files) == 2
+    assert len(snap_files) == 4
 
-    # Legacy 47-col v3 snapshot at ts_m6 must be rebuilt (not skipped) to include 50-col FIRMS schema
+    # Legacy 47-col v3 snapshot at ts_m3 must be rebuilt (not skipped) to include 50-col FIRMS schema
     from src.features.pipeline import DYN_FEATURE_COLUMNS
     from src.features.ring_buffer import LocalRingBuffer
     from src.geo_constants import HOTSPOT_V4_COLUMNS
 
-    rb = LocalRingBuffer(tmp_path / "cache" / "ring_buffer")
+    rb = LocalRingBuffer(tmp_path / "cache" / "ring_buffer", keep_hourly_hours=6.0)
     legacy_cols = [c for c in DYN_FEATURE_COLUMNS if c not in set(HOTSPOT_V4_COLUMNS)]
     legacy_feats = {c: np.full(20, 1.0, dtype=np.float32) for c in legacy_cols}
     legacy_feats["_raw_bt_b13"] = np.full(20, 289.0, dtype=np.float32)
     legacy_feats["_raw_btd_15_13"] = np.full(20, -1.0, dtype=np.float32)
-    rb.save_snapshot(ts_m6, legacy_feats, legacy_cols)
+    rb.save_snapshot(ts_m3, legacy_feats, legacy_cols)
     assert rb.snapshot_has_columns(snap_files[0], DYN_FEATURE_COLUMNS) is False
 
     with (
-        patch.object(bootstrap, "find_latest_available_cycle", side_effect=[ts_latest, ts_m6, ts_m3]),
+        patch.object(bootstrap, "find_latest_available_cycle", side_effect=[ts_latest, ts_m3]),
         patch.object(bootstrap, "fetch_ecmwf_full_bbox", return_value=fake_ecmwf),
         patch.object(bootstrap, "load_or_refresh_firms", return_value=empty_firms_dataframe()),
         patch.object(bootstrap, "fetch_himawari_snapshot", return_value=fake_sat),
     ):
-        bootstrap.run_bootstrap(hours_back=6, backfill_days=7, run_air4thai=False, sync_meta=False, dry_run_dir=r2_out)
+        bootstrap.run_bootstrap(hours_back=3, backfill_days=7, run_air4thai=False, sync_meta=False, dry_run_dir=r2_out)
     assert rb.snapshot_has_columns(snap_files[0], DYN_FEATURE_COLUMNS) is True
 
-    # Backfill pred_history across cached ring-buffer slots (1 day slot + 1 night slot)
+    # Backfill pred_history across all 4 cached hourly ring-buffer slots (day + night)
     for reg in ("day", "night"):
         _create_smoke_onnx_bundle(
             tmp_path / "models" / "onnx" / "dl_v2" / "ir_pinball" / f"exp_2km_full_ecmwf_Air4Thai_{reg}_pm25",
             seq_len=17,
         )
     bootstrap.run_bootstrap(
-        hours_back=6,
+        hours_back=3,
         backfill_days=7,
-        backfill_preds_hours=6,
+        backfill_preds_hours=3,
         run_ring_buffer=False,
         run_air4thai=False,
         sync_meta=False,
         dry_run_dir=r2_out,
     )
     hist_after = json.loads(gzip.decompress((r2_out / "v1/stations/history_7d.json.gz").read_bytes()).decode("utf-8"))
-    assert len(hist_after["pred_history"]["02t"]["ts"]) == 2
+    assert len(hist_after["pred_history"]["02t"]["ts"]) == 4
 
     # Confirm run_all CLI no longer accepts --backfill-days (kept strictly in bootstrap.py)
     monkeypatch.setattr(sys, "argv", ["run_all", "--backfill-days", "7"])

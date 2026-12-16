@@ -227,7 +227,11 @@ def run_pipeline(
 
             ring_dir = local_cache_dir / "ring_buffer"
             seq_cfg = p_cfg["sequence"]
-            ring = LocalRingBuffer(ring_dir, max_age_hours=float(seq_cfg.get("ring_buffer_max_hours", 54)))
+            ring = LocalRingBuffer(
+                ring_dir,
+                max_age_hours=float(seq_cfg.get("ring_buffer_max_hours", 54)),
+                keep_hourly_hours=float(seq_cfg.get("ring_buffer_hourly_hours", 24)),
+            )
             imputed = assemble_and_cache_snapshot(
                 cycle_utc=cycle_utc,
                 sat_raw=sat_raw,

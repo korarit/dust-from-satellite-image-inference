@@ -98,6 +98,7 @@ def run_bootstrap(
     hours_back: int = 48,
     backfill_days: int = 7,
     backfill_preds_hours: int = 0,
+    slot_hours: float = 1.0,
     run_ring_buffer: bool = True,
     run_air4thai: bool = True,
     sync_meta: bool = True,
@@ -210,8 +211,15 @@ def run_bootstrap(
         )
 
         ring_dir = local_cache_dir / "ring_buffer"
-        eff_max_age = max(float(p_cfg["sequence"].get("ring_buffer_max_hours", 54)), float(hours_back) + 6.0)
-        ring = LocalRingBuffer(ring_dir, max_age_hours=eff_max_age)
+        seq_cfg = p_cfg["sequence"]
+        slot_h = max(0.5, float(slot_hours))
+        eff_max_age = max(float(seq_cfg.get("ring_buffer_max_hours", 54)), float(hours_back) + 6.0)
+        keep_hourly_h = max(
+            float(seq_cfg.get("ring_buffer_hourly_hours", 24.0)),
+            float(backfill_preds_hours),
+            float(hours_back) + 6.0 if slot_h <= 1.5 else 0.0,
+        )
+        ring = LocalRingBuffer(ring_dir, max_age_hours=eff_max_age, keep_hourly_hours=keep_hourly_h)
         existing_snaps = [
             ts for ts, p in ring.list_snapshots()
             if ring.snapshot_has_columns(p, DYN_FEATURE_COLUMNS)
@@ -225,32 +233,36 @@ def run_bootstrap(
         ])
         grid_tree = cKDTree(grid_xy_km)
 
-        cadence_h = float(p_cfg["sequence"]["cadence_hours"])
-        n_slots = int(round(hours_back / cadence_h))
-        slots = [latest_cycle - pd.Timedelta(hours=cadence_h * k) for k in range(n_slots, 0, -1)]
+        n_slots = int(round(hours_back / slot_h))
+        slots = [latest_cycle - pd.Timedelta(hours=slot_h * k) for k in range(n_slots, -1, -1)]
         if slots:
             logger.info(
-                "Bootstrap ring buffer: %d slots (%s -> %s)",
-                len(slots), slots[0].isoformat(), slots[-1].isoformat(),
+                "Bootstrap ring buffer: %d slots every %.1fh (%s -> %s)",
+                len(slots), slot_h, slots[0].isoformat(), slots[-1].isoformat(),
             )
         t_rb = time.perf_counter()
         added_cnt, cached_cnt, missing_cnt, failed_cnt = 0, 0, 0, 0
+        prefer_hourly = bool(h_cfg.get("prefer_hourly", False))
 
         for idx, ts in enumerate(slots, start=1):
-            if any(abs((ex - ts).total_seconds()) <= 2700.0 for ex in existing_snaps):
+            if any(abs((ex - ts).total_seconds()) <= 1800.0 for ex in existing_snaps):
                 cached_cnt += 1
                 logger.info("[%d/%d] Skipping already-cached slot near %s", idx, len(slots), ts.isoformat())
                 continue
-            cycle = find_latest_available_cycle(
-                now_utc=ts + pd.Timedelta(minutes=15),
-                bands=tuple(h_cfg["bands"]),
-                segments=list(h_cfg["segments"]),
-                lookback_cycles=4,
-                min_delay_minutes=0,
-                bucket_h9=str(h_cfg.get("bucket_h9", "noaa-himawari9")),
-                bucket_h8=str(h_cfg.get("bucket_h8", "noaa-himawari8")),
-                region=str(h_cfg.get("region", "us-east-1")),
-            )
+            if ts == latest_cycle:
+                cycle = latest_cycle
+            else:
+                cycle = find_latest_available_cycle(
+                    now_utc=ts + pd.Timedelta(minutes=15),
+                    bands=tuple(h_cfg["bands"]),
+                    segments=list(h_cfg["segments"]),
+                    lookback_cycles=4,
+                    min_delay_minutes=0,
+                    bucket_h9=str(h_cfg.get("bucket_h9", "noaa-himawari9")),
+                    bucket_h8=str(h_cfg.get("bucket_h8", "noaa-himawari8")),
+                    region=str(h_cfg.get("region", "us-east-1")),
+                    prefer_hourly=prefer_hourly,
+                )
             if cycle is None:
                 missing_cnt += 1
                 logger.warning("[%d/%d] Skipping missing historical Himawari slot near %s", idx, len(slots), ts.isoformat())
@@ -298,7 +310,11 @@ def run_bootstrap(
         ring_dir = local_cache_dir / "ring_buffer"
         seq_cfg = p_cfg["sequence"]
         eff_max_age = max(float(seq_cfg.get("ring_buffer_max_hours", 54)), float(hours_back) + 6.0)
-        ring = LocalRingBuffer(ring_dir, max_age_hours=eff_max_age)
+        keep_hourly_h = max(
+            float(seq_cfg.get("ring_buffer_hourly_hours", 24.0)),
+            float(backfill_preds_hours),
+        )
+        ring = LocalRingBuffer(ring_dir, max_age_hours=eff_max_age, keep_hourly_hours=keep_hourly_h)
         snaps = ring.list_snapshots()
         if not snaps:
             logger.warning("Skipping pred_history backfill: ring buffer has no snapshots.")
@@ -442,6 +458,7 @@ def main() -> None:
     parser.add_argument("--hours-back", type=int, default=48)
     parser.add_argument("--backfill-days", type=int, default=7)
     parser.add_argument("--backfill-preds-hours", type=int, default=0)
+    parser.add_argument("--slot-hours", type=float, default=1.0)
     parser.add_argument("--skip-ring-buffer", action="store_true")
     parser.add_argument("--skip-air4thai", action="store_true")
     parser.add_argument("--skip-meta", action="store_true")
@@ -451,6 +468,7 @@ def main() -> None:
         hours_back=args.hours_back,
         backfill_days=args.backfill_days,
         backfill_preds_hours=args.backfill_preds_hours,
+        slot_hours=args.slot_hours,
         run_ring_buffer=not args.skip_ring_buffer,
         run_air4thai=not args.skip_air4thai,
         sync_meta=not args.skip_meta,

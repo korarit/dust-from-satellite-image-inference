@@ -27,6 +27,10 @@ on:
         description: "Hours of ring buffer history to backfill into station pred_history (0 to skip)"
         type: string
         default: "48"
+      slot_hours:
+        description: "Ring buffer backfill cadence in hours (1 = hourly, 3 = 3-hourly)"
+        type: string
+        default: "1"
 
 concurrency:
   group: dust-prediction-inference-prod
@@ -35,7 +39,7 @@ concurrency:
 jobs:
   bootstrap:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 55
     env:
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -80,7 +84,7 @@ jobs:
           if ! [[ "${{ inputs.backfill_preds_hours }}" =~ ^[0-9]+$ ]] || [ "${{ inputs.backfill_preds_hours }}" -gt 72 ]; then
             echo "Invalid backfill_preds_hours (must be 0..72)" && exit 1
           fi
-          ARGS="--hours-back ${{ inputs.hours_back }} --backfill-days ${{ inputs.backfill_days }} --backfill-preds-hours ${{ inputs.backfill_preds_hours }}"
+          ARGS="--hours-back ${{ inputs.hours_back }} --backfill-days ${{ inputs.backfill_days }} --backfill-preds-hours ${{ inputs.backfill_preds_hours }} --slot-hours ${{ inputs.slot_hours }}"
           if [ "${{ inputs.run_ring_buffer }}" != "true" ]; then ARGS="$ARGS --skip-ring-buffer"; fi
           if [ "${{ inputs.run_air4thai }}" != "true" ]; then ARGS="$ARGS --skip-air4thai"; fi
           if [ "${{ inputs.sync_meta }}" != "true" ]; then ARGS="$ARGS --skip-meta"; fi

@@ -59,10 +59,16 @@ def _dequantize_columns(q: np.ndarray, vmin: np.ndarray, scale: np.ndarray) -> n
 class LocalRingBuffer:
     """Manages compact `.npz` snapshots for 48h causal sequence + GNN multi-lag lookup."""
 
-    def __init__(self, cache_dir: Path, max_age_hours: float = 54.0) -> None:
+    def __init__(
+        self,
+        cache_dir: Path,
+        max_age_hours: float = 54.0,
+        keep_hourly_hours: float = 0.0,
+    ) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.max_age_hours = float(max_age_hours)
+        self.keep_hourly_hours = max(0.0, float(keep_hourly_hours))
 
     @staticmethod
     def _filename_for_ts(ts_utc: pd.Timestamp) -> str:
@@ -138,10 +144,12 @@ class LocalRingBuffer:
         plus up to 2 recent sub-3h snapshots (<= 3.5h old), bounding cache to <= ~20 files.
         """
         ref = pd.to_datetime(ref_ts_utc, utc=True)
+        snaps = self.list_snapshots()
+        if snaps and snaps[-1][0] > ref:
+            ref = snaps[-1][0]
         cutoff = ref - pd.Timedelta(hours=self.max_age_hours)
         recent_cutoff = ref - pd.Timedelta(hours=3.5)
 
-        snaps = self.list_snapshots()
         keep_paths = set()
 
         # Keep up to 2 latest recent snapshots (within 3.5h) for accurate 3h BT delta calculation
@@ -164,6 +172,23 @@ class LocalRingBuffer:
             if best is not None:
                 keep_paths.add(best[1])
             slot += pd.Timedelta(hours=3)
+
+        # Optionally retain 1h canonical slots over [ref - keep_hourly_hours, ref] for hourly backfill
+        if self.keep_hourly_hours > 0.0:
+            hourly_cutoff = max(cutoff, ref - pd.Timedelta(hours=self.keep_hourly_hours))
+            h_slot = hourly_cutoff.floor("h")
+            h_end = ref.floor("h")
+            while h_slot <= h_end:
+                best = None
+                for ts, p in snaps:
+                    if ts < cutoff:
+                        continue
+                    err = abs((ts - h_slot).total_seconds())
+                    if err <= 2700.0 and (best is None or err < best[0]):
+                        best = (err, p)
+                if best is not None:
+                    keep_paths.add(best[1])
+                h_slot += pd.Timedelta(hours=1)
 
         removed = 0
         for ts, p in snaps:

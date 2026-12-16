@@ -71,6 +71,7 @@ sequence:
   cadence_hours: 3.0
   tolerance_hours: 1.47
   ring_buffer_max_hours: 54
+  ring_buffer_hourly_hours: 24
 
 runtime:
   timezone: "Asia/Bangkok"
