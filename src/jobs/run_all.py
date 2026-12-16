@@ -1,4 +1,4 @@
-"""Main hourly orchestration job: Air4Thai 7d + ECMWF + Himawari-9 + ONNX + R2 publish."""
+"""Main hourly orchestration job: Air4Thai 7d + ECMWF + FIRMS + Himawari-9 + 2-Stage ONNX + R2 publish."""
 
 from __future__ import annotations
 
@@ -31,14 +31,26 @@ from src.export.station_outputs import (
     build_stations_latest_payload,
     match_stations_to_grid_cells,
     refresh_stations_latest_predictions,
+    station_preds_to_sid_map,
 )
 from src.features.pipeline import DYN_FEATURE_COLUMNS, assemble_and_cache_snapshot
 from src.features.ring_buffer import LocalRingBuffer
 from src.geo_constants import TOPO_SOLAR_COLUMNS
-from src.inference.cycle_runner import predict_cycle_from_sequence, resolve_active_manifests
+from src.inference.cycle_runner import (
+    predict_cycle_from_sequence,
+    resolve_active_manifests,
+    resolve_stage2_manifest,
+)
 
 _resolve_active_manifests = resolve_active_manifests
-from src.ingest.air4thai import sync_air4thai_7d
+from src.inference.stage2_runner import (
+    build_station_residual_table,
+    load_or_build_stage2_grid_graph,
+    run_stage2_full_grid,
+    run_stage2_station_loso,
+)
+from src.ingest.air4thai import history_json_to_dataframe, sync_air4thai_7d
+from src.ingest.firms import load_or_refresh_firms
 from src.ingest.himawari9 import fetch_himawari_snapshot, find_latest_available_cycle
 from src.ingest.openmeteo_ecmwf import extract_ecmwf_hourly_snapshot, load_or_refresh_ecmwf
 from src.jobs.bootstrap import sync_static_meta
@@ -82,6 +94,8 @@ def run_pipeline(
     r2_cfg = cfgs["r2"]
     keys = r2_cfg["keys"]
     cc = r2_cfg["r2"]["cache_control"]
+    s2_cfg = m_cfg.get("stage2") or {}
+    stage2_enabled = bool(s2_cfg.get("enabled", False))
 
     creds = R2Credentials("", "", "", "", "") if dry_run_dir is not None else load_r2_credentials(r2_cfg)
     fallback_dir = dry_run_dir or (PROJECT_ROOT / "outputs" / "dry_run_r2" if not creds.is_configured else None)
@@ -95,9 +109,10 @@ def run_pipeline(
     need_stations = mode in ("all", "air4thai_only")
     existing_history_7d = (
         r2.get_json(keys["stations_history_7d"], compressed=True)
-        if need_stations
+        if (need_stations or stage2_enabled)
         else None
     )
+    existing_latest_cache: Optional[Dict[str, Any]] = None
     station_cell_map: Dict[str, int] = {}
 
     # 1. Air4Thai Incremental Ingestion
@@ -119,9 +134,24 @@ def run_pipeline(
         except Exception as exc:
             logger.error("Air4Thai sync failed (continuing pipeline): %s", exc)
 
-    # 2. Grid Inference (Himawari-9 + Open-Meteo ECMWF + ONNX)
+    if (not air4thai_ok) and stage2_enabled and mode in ("all", "grid_only"):
+        existing_latest_cache = r2.get_json(keys["stations_latest"], compressed=True)
+        if existing_latest_cache:
+            meta_rows = [
+                {"station_id": st["station_id"], "lat": st["lat"], "lon": st["lon"]}
+                for st in existing_latest_cache.get("stations") or []
+                if "station_id" in st and "lat" in st and "lon" in st
+            ]
+            if meta_rows:
+                meta_df = pd.DataFrame(meta_rows)
+                station_cell_map = match_stations_to_grid_cells(meta_df, master_df, grid_spec)
+        if existing_history_7d:
+            history_7d_df = history_json_to_dataframe(existing_history_7d)
+
+    # 2. Grid Inference (Himawari-9 + Open-Meteo ECMWF + NASA FIRMS + 2-Stage ONNX)
     grid_ts_utc: Optional[pd.Timestamp] = None
     ensemble_preds: Optional[Dict[str, np.ndarray]] = None
+    station_ensemble_override: Optional[Dict[str, Dict[str, float]]] = None
     per_model_preds: Dict[str, Dict[str, np.ndarray]] = {}
     grid_channels: List[Dict[str, Any]] = []
     history_channels: List[Dict[str, Any]] = []
@@ -132,6 +162,7 @@ def run_pipeline(
     regime_summary: Optional[str] = None
     active_weights: Dict[str, float] = {}
     cqr_info: Optional[Dict[str, Any]] = None
+    stage2_info: Optional[Dict[str, Any]] = None
 
     if mode in ("all", "grid_only"):
         h_cfg = p_cfg["himawari"]
@@ -156,6 +187,7 @@ def run_pipeline(
                 raise RuntimeError(
                     f"Zero ONNX models found under {models_root}. Place ONNX bundles in models/onnx/ first."
                 )
+            stage2_manifest = resolve_stage2_manifest(cycle_utc, models_root, p_cfg, m_cfg) if stage2_enabled else None
 
             grid_ts_utc = cycle_utc
             ecmwf_payload, _ = load_or_refresh_ecmwf(
@@ -170,6 +202,16 @@ def run_pipeline(
             ecmwf_snap_df = extract_ecmwf_hourly_snapshot(ecmwf_payload, cycle_utc)
             del ecmwf_payload
 
+            local_cache_dir = PROJECT_ROOT / p_cfg["runtime"]["local_cache_dir"]
+            hotspots_df = load_or_refresh_firms(
+                pipeline_cfg=p_cfg,
+                r2=r2,
+                r2_key=keys.get("latest_firms"),
+                cache_control=cc["latest"],
+                local_cache_path=local_cache_dir / "firms_72h.parquet",
+                now_utc=cycle_utc,
+            )
+
             grid_lats = master_df["centroid_lat"].to_numpy(dtype=np.float64)
             grid_lons = master_df["centroid_lon"].to_numpy(dtype=np.float64)
             sat_raw = fetch_himawari_snapshot(
@@ -183,7 +225,7 @@ def run_pipeline(
                 region=str(h_cfg.get("region", "us-east-1")),
             )
 
-            ring_dir = PROJECT_ROOT / p_cfg["runtime"]["local_cache_dir"] / "ring_buffer"
+            ring_dir = local_cache_dir / "ring_buffer"
             seq_cfg = p_cfg["sequence"]
             ring = LocalRingBuffer(ring_dir, max_age_hours=float(seq_cfg.get("ring_buffer_max_hours", 54)))
             imputed = assemble_and_cache_snapshot(
@@ -193,8 +235,9 @@ def run_pipeline(
                 master_df=master_df,
                 ring=ring,
                 p_cfg=p_cfg,
+                hotspots_df=hotspots_df,
             )
-            del sat_raw, ecmwf_snap_df
+            del sat_raw, ecmwf_snap_df, hotspots_df
 
             sat_aux_vectors = {
                 k: imputed[f"_raw_{k}"]
@@ -220,6 +263,7 @@ def run_pipeline(
                 cadence_hours=float(seq_cfg["cadence_hours"]),
                 tolerance_hours=float(seq_cfg["tolerance_hours"]),
             )
+            latest_dyn = {c: imputed[c] for c in DYN_FEATURE_COLUMNS if c in imputed}
             del imputed
             gc.collect()
 
@@ -227,7 +271,7 @@ def run_pipeline(
                 [master_df[c].to_numpy(dtype=np.float32) for c in TOPO_SOLAR_COLUMNS]
             ).astype(np.float32)
 
-            ensemble_preds, per_model_preds, active_weights, regime_summary, cqr_info = (
+            stage1_preds, per_model_preds, active_weights, regime_summary, cqr_info = (
                 predict_cycle_from_sequence(
                     cycle_utc=cycle_utc,
                     seq_dyn_raw=seq_dyn_raw,
@@ -239,8 +283,89 @@ def run_pipeline(
                     m_cfg=m_cfg,
                 )
             )
-
             del seq_dyn_raw, seq_mask, stat_raw_all
+            gc.collect()
+
+            # Export 1-Stage Prod-4 comparison alongside 2-Stage primary ensemble
+            per_model_preds["stage1_ensemble"] = stage1_preds
+
+            if stage2_manifest is not None:
+                s2_graph = load_or_build_stage2_grid_graph(
+                    master_df=master_df,
+                    stations_meta_df=meta_df,
+                    station_cell_map=station_cell_map,
+                    cache_path=local_cache_dir / "stage2_grid_graph.npz",
+                    k_pool=int(s2_cfg.get("k_pool", 24)),
+                    max_dist_km=float(s2_cfg.get("max_dist_km", 200.0)),
+                )
+                nbr_raw, nbr_active = build_station_residual_table(
+                    station_ids=s2_graph["station_ids"],
+                    station_cell_map=station_cell_map,
+                    station_elev_m=s2_graph["station_elev_m"],
+                    cycle_utc=cycle_utc,
+                    history_7d_df=history_7d_df,
+                    pred_history=(existing_history_7d or {}).get("pred_history"),
+                    stage1_raw_preds=stage1_preds,
+                    cloud_occluded_flag=latest_dyn["cloud_occluded_flag"],
+                    max_lag_hours=float(s2_cfg.get("max_lag_hours", 6.0)),
+                )
+                ensemble_preds, s2_grid_diag = run_stage2_full_grid(
+                    cycle_utc=cycle_utc,
+                    models_root=models_root,
+                    p_cfg=p_cfg,
+                    m_cfg=m_cfg,
+                    graph=s2_graph,
+                    nbr_raw_table=nbr_raw,
+                    nbr_active_mask=nbr_active,
+                    stage1_raw_preds=stage1_preds,
+                    latest_dyn=latest_dyn,
+                    master_df=master_df,
+                )
+                s2_eval_diag: Dict[str, Any] = {}
+                if station_cell_map:
+                    stn_preds, local_map, s2_eval_diag = run_stage2_station_loso(
+                        cycle_utc=cycle_utc,
+                        models_root=models_root,
+                        p_cfg=p_cfg,
+                        m_cfg=m_cfg,
+                        graph=s2_graph,
+                        nbr_raw_table=nbr_raw,
+                        nbr_active_mask=nbr_active,
+                        stage1_raw_preds=stage1_preds,
+                        latest_dyn=latest_dyn,
+                        master_df=master_df,
+                        station_cell_map=station_cell_map,
+                    )
+                    station_ensemble_override = station_preds_to_sid_map(local_map, stn_preds)
+
+                cqr_info = {
+                    **(cqr_info or {}),
+                    "enabled": True,
+                    "target_coverage": float((s2_cfg.get("cqr") or {}).get("target_coverage", 0.80)),
+                    "ensemble": s2_grid_diag["cqr"],
+                }
+                stage2_info = {
+                    "enabled": True,
+                    "min_excl_km_grid": float(s2_cfg.get("min_excl_km_grid", 0.0)),
+                    "min_excl_km_eval": float(s2_cfg.get("min_excl_km_eval", 3.0)),
+                    "cqr": s2_grid_diag["cqr"],
+                    "n_active_stations": s2_grid_diag["n_active_stations"],
+                    "mean_active_nbrs_grid": s2_grid_diag["mean_active_nbrs"],
+                    "mean_active_nbrs_eval": s2_eval_diag.get("mean_active_nbrs"),
+                }
+                logger.info(
+                    "Stage-2 ONNX complete: active_stations=%d, grid_mean_nbrs=%.2f, eval_loso_mean_nbrs=%s",
+                    s2_grid_diag["n_active_stations"],
+                    s2_grid_diag["mean_active_nbrs"],
+                    s2_eval_diag.get("mean_active_nbrs"),
+                )
+                del s2_graph, nbr_raw, nbr_active
+            else:
+                ensemble_preds = stage1_preds
+                station_ensemble_override = None
+                stage2_info = {"enabled": False}
+
+            del latest_dyn
             gc.collect()
 
             grid_row = master_df["grid_row"].to_numpy(dtype=np.int32)
@@ -312,6 +437,7 @@ def run_pipeline(
             per_model_preds=per_model_preds,
             grid_ts_utc=grid_ts_utc,
             existing_latest_payload=existing_latest,
+            station_ensemble_override=station_ensemble_override,
         )
         latest_station_ts = st_latest.get("latest_station_ts_utc")
         r2.put_json(keys["stations_latest"], st_latest, cache_control=cc["stations"], compress=True)
@@ -325,11 +451,12 @@ def run_pipeline(
                 per_model_preds=per_model_preds,
                 grid_ts_utc=grid_ts_utc,
                 retention_days=int(r2_cfg["r2"].get("retention_days", 7)),
+                station_ensemble_override=station_ensemble_override,
             )
             r2.put_json(keys["stations_history_7d"], hist_payload, cache_control=cc["stations"], compress=True)
     elif ensemble_preds is not None and grid_ts_utc is not None:
         # In grid_only mode or Air4Thai outage, refresh station predictions without dropping pred_history
-        existing_latest = r2.get_json(keys["stations_latest"], compressed=True)
+        existing_latest = existing_latest_cache or r2.get_json(keys["stations_latest"], compressed=True)
         if existing_latest:
             refreshed = refresh_stations_latest_predictions(
                 existing_latest_payload=existing_latest,
@@ -338,6 +465,7 @@ def run_pipeline(
                 ensemble_preds=ensemble_preds,
                 per_model_preds=per_model_preds,
                 grid_ts_utc=grid_ts_utc,
+                station_ensemble_override=station_ensemble_override,
             )
             r2.put_json(keys["stations_latest"], refreshed, cache_control=cc["stations"], compress=True)
             if not station_cell_map:
@@ -351,8 +479,7 @@ def run_pipeline(
         if station_cell_map:
             existing_hist = existing_history_7d or r2.get_json(keys["stations_history_7d"], compressed=True)
             if existing_hist:
-                from src.ingest.air4thai import history_json_to_dataframe
-                hist_df_fallback = history_json_to_dataframe(existing_hist)
+                hist_df_fallback = history_df_from_cache(history_7d_df, existing_hist)
                 hist_payload = build_stations_history_7d_payload(
                     history_7d_df=hist_df_fallback,
                     existing_payload=existing_hist,
@@ -361,6 +488,7 @@ def run_pipeline(
                     per_model_preds=per_model_preds,
                     grid_ts_utc=grid_ts_utc,
                     retention_days=int(r2_cfg["r2"].get("retention_days", 7)),
+                    station_ensemble_override=station_ensemble_override,
                 )
                 r2.put_json(keys["stations_history_7d"], hist_payload, cache_control=cc["stations"], compress=True)
 
@@ -382,9 +510,14 @@ def run_pipeline(
             models_config_sha256=models_sha,
             retention_days=int(r2_cfg["r2"].get("retention_days", 7)),
             cqr_info=cqr_info,
+            stage2_info=stage2_info,
         )
         r2.put_json(keys["latest_manifest"], manifest, cache_control=cc["latest"], compress=False)
         logger.info("Published atomic manifest -> %s", keys["latest_manifest"])
+
+
+def history_df_from_cache(history_7d_df: pd.DataFrame, existing_hist: Dict[str, Any]) -> pd.DataFrame:
+    return history_7d_df if not history_7d_df.empty else history_json_to_dataframe(existing_hist)
 
 
 def main() -> None:

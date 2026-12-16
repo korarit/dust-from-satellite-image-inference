@@ -88,6 +88,16 @@ class LocalRingBuffer:
         items.sort(key=lambda x: x[0])
         return items
 
+    @staticmethod
+    def snapshot_has_columns(path: Path, required_cols: Sequence[str]) -> bool:
+        """Checks whether a cached `.npz` snapshot contains all `required_cols`."""
+        try:
+            with np.load(path, allow_pickle=False) as z:
+                saved = {str(c) for c in z["cols"].tolist()}
+            return all(c in saved for c in required_cols)
+        except Exception:
+            return False
+
     def save_snapshot(
         self,
         ts_utc: pd.Timestamp,
@@ -258,7 +268,7 @@ class LocalRingBuffer:
 
             if saved_cols != col_list:
                 col_pos = {c: idx for idx, c in enumerate(saved_cols)}
-                reordered = np.full((n_cells, c_dyn), np.nan, dtype=np.float32)
+                reordered = np.zeros((n_cells, c_dyn), dtype=np.float32)
                 for j, c in enumerate(col_list):
                     if c in col_pos:
                         reordered[:, j] = mat[:, col_pos[c]]

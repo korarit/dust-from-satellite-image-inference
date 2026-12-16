@@ -368,6 +368,9 @@ def test_cross_repo_physics_and_ring_buffer_parity(tmp_path: Path):
         assert np.allclose(imputed["bt_b07"], ref_res["bt_b07"])
 
     # 3. Verify RingBuffer preserves raw NaN for BT13 (no 210K delta pollution!) & prunes > 3h
+    from src.geo_constants import HOTSPOT_V4_COLUMNS
+    for hc in HOTSPOT_V4_COLUMNS:
+        imputed[hc] = np.zeros(n, dtype=np.float32)
     dyn_cols = [c for c in FULL_ECMWF_COLUMNS if c not in set(TOPO_SOLAR_COLUMNS)]
     rb = LocalRingBuffer(tmp_path / "rb", max_age_hours=54.0)
     rb.save_snapshot(
@@ -406,3 +409,106 @@ def test_vectorized_textures_corner_and_center():
     assert np.isclose(tex["b13_mean_3x3"][1], np.nanmean(p3), atol=1e-4)
     assert np.isclose(tex["b13_std_3x3"][1], np.nanstd(p3), atol=1e-4)
     assert np.isnan(tex["b13_std_3x3"][0])
+
+
+def test_firms_causal_features_and_ring_buffer_backward_compat(tmp_path: Path):
+    import pyproj
+    from src.features.pipeline import DYN_FEATURE_COLUMNS
+    from src.geo_constants import HOTSPOT_V4_COLUMNS
+    from src.ingest import firms
+
+    cycle_utc = pd.Timestamp("2026-12-16 06:00:00+00:00")
+    cycle_sec = int(cycle_utc.timestamp())
+
+    # Cell 0 at (18.80, 99.00) with wind blowing from west -> east (u=+3.0, v=0.0)
+    # Upwind hotspot 10 km west (~98.90 lon) 2h ago, downwind hotspot 10 km east, and 1 FUTURE hotspot (+2h)
+    cell_lats = np.array([18.80, 13.75], dtype=np.float64)
+    cell_lons = np.array([99.00, 100.50], dtype=np.float64)
+    u10 = np.array([3.0, 0.0], dtype=np.float32)
+    v10 = np.array([0.0, 0.0], dtype=np.float32)
+    blh = np.array([600.0, 300.0], dtype=np.float32)
+    elev = np.array([300.0, 10.0], dtype=np.float32)
+
+    to_utm = pyproj.Transformer.from_crs("EPSG:4326", "EPSG:32647", always_xy=True)
+    c_ux, c_uy = to_utm.transform(cell_lons, cell_lats)
+
+    # Place upwind fire 10 km west of cell 0, future fire 1 km away (must be ignored!)
+    f_x = np.array([c_ux[0] / 1000.0 - 10.0, c_ux[0] / 1000.0 + 10.0, c_ux[0] / 1000.0 - 1.0], dtype=np.float32)
+    f_y = np.array([c_uy[0] / 1000.0, c_uy[0] / 1000.0, c_uy[0] / 1000.0], dtype=np.float32)
+    f_lon, f_lat = pyproj.Transformer.from_crs("EPSG:32647", "EPSG:4326", always_xy=True).transform(
+        f_x * 1000.0, f_y * 1000.0
+    )
+    hotspots_df = pd.DataFrame({
+        "lat": f_lat,
+        "lon": f_lon,
+        "frp": np.array([25.0, 25.0, 9999.0], dtype=np.float32),
+        "acq_ts_sec": np.array([cycle_sec - 7200, cycle_sec - 7200, cycle_sec + 7200], dtype=np.int64),
+        "ux_km": f_x,
+        "uy_km": f_y,
+    })
+
+    # 1. v4_3feat schema mode (strictly causal: future fire excluded -> count == 2, not 3!)
+    f3 = firms.compute_causal_hotspot_features(
+        cell_lats, cell_lons, u10, v10, cycle_utc, hotspots_df, schema_mode="v4_3feat"
+    )
+    f3_chunk1 = firms.compute_causal_hotspot_features(
+        cell_lats, cell_lons, u10, v10, cycle_utc, hotspots_df, schema_mode="v4_3feat", fire_chunk_size=1
+    )
+    for k in HOTSPOT_V4_COLUMNS:
+        assert np.allclose(f3[k], f3_chunk1[k], atol=1e-6)
+    assert set(f3) == set(HOTSPOT_V4_COLUMNS)
+    assert f3["hotspot_count_100km_24h"][0] == 2.0
+    assert np.isclose(f3["hotspot_log_frp_100km_24h"][0], np.log1p(50.0), atol=1e-4)
+    assert f3["hotspot_upwind_frp_200km_48h"][0] > 0.0
+    assert f3["hotspot_count_100km_24h"][1] == 0.0
+
+    # Pure upwind vs pure downwind check
+    only_downwind = hotspots_df.iloc[[1]].reset_index(drop=True)
+    f3_dw = firms.compute_causal_hotspot_features(
+        cell_lats, cell_lons, u10, v10, cycle_utc, only_downwind, schema_mode="v4_3feat"
+    )
+    assert f3_dw["hotspot_upwind_frp_200km_48h"][0] == 0.0
+
+    # 2. v41_gaussian_1feat schema mode
+    f1 = firms.compute_causal_hotspot_features(
+        cell_lats, cell_lons, u10, v10, cycle_utc, hotspots_df,
+        schema_mode="v41_gaussian_1feat", blh_m=blh, elevation_m=elev,
+    )
+    assert list(f1.keys()) == ["hotspot_upwind_frp_200km_48h"]
+    assert f1["hotspot_upwind_frp_200km_48h"][0] > 0.0
+    assert f1["hotspot_upwind_frp_200km_48h"][1] == 0.0
+
+    # 3. Empty FIRMS + API outage graceful fallback to 0.0
+    f_empty = firms.compute_causal_hotspot_features(
+        cell_lats, cell_lons, u10, v10, cycle_utc, firms.empty_firms_dataframe(), schema_mode="v4_3feat"
+    )
+    assert all(np.all(v == 0.0) for v in f_empty.values())
+
+    p_cfg_firms = {"firms": {"cache_ttl_hours": 3.0, "sources": ["VIIRS_NOAA20_NRT"], "timeout_sec": 2}}
+    with patch("src.ingest.firms.requests.get", side_effect=RuntimeError("network down")):
+        df_fail = firms.load_or_refresh_firms(p_cfg_firms, local_cache_path=tmp_path / "firms.parquet", now_utc=cycle_utc)
+        assert df_fail.empty and list(df_fail.columns) == list(firms.FIRMS_TABLE_COLUMNS)
+
+    # 4. Ring buffer backward compatibility with legacy v3 47-col snapshots (missing 3 FIRMS cols)
+    legacy_cols = [c for c in DYN_FEATURE_COLUMNS if c not in set(HOTSPOT_V4_COLUMNS)]
+    assert len(DYN_FEATURE_COLUMNS) == 50 and len(legacy_cols) == 47
+    rb = LocalRingBuffer(tmp_path / "rb_legacy", max_age_hours=54.0)
+    legacy_feats = {c: np.full(2, 1.5, dtype=np.float32) for c in legacy_cols}
+    legacy_feats["_raw_bt_b13"] = np.full(2, 290.0, dtype=np.float32)
+    legacy_feats["_raw_btd_15_13"] = np.full(2, -1.0, dtype=np.float32)
+    legacy_path = rb.save_snapshot(cycle_utc - pd.Timedelta(hours=3), legacy_feats, legacy_cols)
+    assert rb.snapshot_has_columns(legacy_path, DYN_FEATURE_COLUMNS) is False
+    assert rb.snapshot_has_columns(legacy_path, legacy_cols) is True
+
+    loaded_legacy = rb.load_snapshot_dict(legacy_path, DYN_FEATURE_COLUMNS)
+    for hc in HOTSPOT_V4_COLUMNS:
+        assert np.all(loaded_legacy[hc] == 0.0) and loaded_legacy[hc].dtype == np.float32
+
+    cur_feats = {c: np.full(2, 2.0, dtype=np.float32) for c in DYN_FEATURE_COLUMNS}
+    seq_dyn, seq_mask, _ = rb.assemble_causal_sequence(cycle_utc, cur_feats, DYN_FEATURE_COLUMNS, seq_len=17, cadence_hours=3.0)
+    assert seq_dyn.shape == (2, 17, 50)
+    assert seq_mask[:, -2].tolist() == [1.0, 1.0]
+    for hc in HOTSPOT_V4_COLUMNS:
+        idx_h = DYN_FEATURE_COLUMNS.index(hc)
+        assert np.all(seq_dyn[:, -2, idx_h] == 0.0)
+        assert np.all(np.isfinite(seq_dyn[:, -2, idx_h]))

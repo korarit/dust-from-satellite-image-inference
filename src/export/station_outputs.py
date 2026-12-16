@@ -58,18 +58,37 @@ def match_stations_to_grid_cells(
     return mapping
 
 
+def station_preds_to_sid_map(
+    local_cell_map: Dict[str, int],
+    preds: Dict[str, np.ndarray],
+) -> Dict[str, Dict[str, float]]:
+    """Converts `(N_stn,)` station prediction arrays into `{station_id: {q_key: val}}`."""
+    return {
+        sid: {k: float(v[pos]) for k, v in preds.items()}
+        for sid, pos in local_cell_map.items()
+    }
+
+
 def _extract_station_pred_bundle(
+    station_id: str,
     cell_idx: Optional[int],
     ensemble_preds: Optional[Dict[str, np.ndarray]],
     per_model_preds: Optional[Dict[str, Dict[str, np.ndarray]]],
+    station_ensemble_override: Optional[Dict[str, Dict[str, float]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    if cell_idx is None or ensemble_preds is None:
+    override = station_ensemble_override.get(station_id) if station_ensemble_override else None
+    if override is not None:
+        ens_dict = {k: round(float(v), 2) for k, v in override.items()}
+    elif cell_idx is not None and ensemble_preds is not None:
+        ens_dict = {k: round(float(v[cell_idx]), 2) for k, v in ensemble_preds.items()}
+    else:
         return None
+
     bundle: Dict[str, Any] = {
-        "ensemble": {k: round(float(v[cell_idx]), 2) for k, v in ensemble_preds.items()},
+        "ensemble": ens_dict,
         "models": {},
     }
-    if per_model_preds:
+    if per_model_preds and cell_idx is not None:
         for m_name, m_preds in per_model_preds.items():
             bundle["models"][m_name] = {k: round(float(v[cell_idx]), 2) for k, v in m_preds.items()}
     return bundle
@@ -84,6 +103,7 @@ def build_stations_latest_payload(
     per_model_preds: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
     grid_ts_utc: Optional[pd.Timestamp] = None,
     existing_latest_payload: Optional[Dict[str, Any]] = None,
+    station_ensemble_override: Optional[Dict[str, Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
     """
     Builds `v1/stations/latest.json.gz`. When grid predictions are absent for this run
@@ -121,8 +141,10 @@ def build_stations_latest_payload(
             }
 
         pred_bundle = (
-            _extract_station_pred_bundle(c_idx, ensemble_preds, per_model_preds)
-            if ensemble_preds is not None
+            _extract_station_pred_bundle(
+                sid, c_idx, ensemble_preds, per_model_preds, station_ensemble_override=station_ensemble_override
+            )
+            if (ensemble_preds is not None or station_ensemble_override is not None)
             else prev_preds_by_id.get(sid)
         )
         records.append({
@@ -159,6 +181,7 @@ def refresh_stations_latest_predictions(
     ensemble_preds: Dict[str, np.ndarray],
     per_model_preds: Dict[str, Dict[str, np.ndarray]],
     grid_ts_utc: pd.Timestamp,
+    station_ensemble_override: Optional[Dict[str, Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
     """
     Updates `predicted` and `grid_ts_utc` inside an existing `stations/latest.json.gz`
@@ -177,7 +200,13 @@ def refresh_stations_latest_predictions(
     for st in stations:
         sid = st.get("station_id")
         c_idx = cell_map.get(sid) if sid else None
-        new_bundle = _extract_station_pred_bundle(c_idx, ensemble_preds, per_model_preds)
+        new_bundle = (
+            _extract_station_pred_bundle(
+                str(sid), c_idx, ensemble_preds, per_model_preds, station_ensemble_override=station_ensemble_override
+            )
+            if sid
+            else None
+        )
         updated_st = dict(st)
         if c_idx is not None:
             updated_st["grid_id"] = str(master_grid_df.iloc[c_idx]["grid_id"])
@@ -258,6 +287,7 @@ def build_stations_history_7d_payload(
     per_model_preds: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
     grid_ts_utc: Optional[pd.Timestamp] = None,
     retention_days: int = 7,
+    station_ensemble_override: Optional[Dict[str, Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
     """
     Packs all stations' 7-day Air4Thai history + hourly-bucketed per-model predictions
@@ -296,9 +326,11 @@ def build_stations_history_7d_payload(
                     slot[m_name] = float(m_vals[i])
 
     # Upsert current grid cycle into its exact UTC hour bucket
-    if grid_ts_utc is not None and station_cell_map and ensemble_preds is not None:
+    if grid_ts_utc is not None and station_cell_map and (ensemble_preds is not None or station_ensemble_override is not None):
         g_ts_hr = (int(pd.to_datetime(grid_ts_utc, utc=True).timestamp()) // 3600) * 3600
-        model_vecs: Dict[str, np.ndarray] = {"ensemble": ensemble_preds["p50"]}
+        model_vecs: Dict[str, np.ndarray] = {}
+        if ensemble_preds is not None:
+            model_vecs["ensemble"] = ensemble_preds["p50"]
         if per_model_preds:
             for m_name, m_preds in per_model_preds.items():
                 model_vecs[m_name] = m_preds["p50"]
@@ -308,6 +340,8 @@ def build_stations_history_7d_payload(
             slot = st_hrs.setdefault(g_ts_hr, {})
             for m_name, vec in model_vecs.items():
                 slot[m_name] = round(float(vec[c_idx]), 2)
+            if station_ensemble_override and sid in station_ensemble_override and "p50" in station_ensemble_override[sid]:
+                slot["ensemble"] = round(float(station_ensemble_override[sid]["p50"]), 2)
 
     # Serialize back sorted by hour
     pred_history: Dict[str, Dict[str, Any]] = {}

@@ -2,7 +2,8 @@
 Dedicated Bootstrap Job (`python -m src.jobs.bootstrap`):
   1. Syncs static R2 metadata (`v1/meta/*`)
   2. Backfills Air4Thai hourly history (`backfill_days`, max 30) -> R2 `v1/stations/*`
-  3. Populates the 48h Himawari + ECMWF local ring buffer (`cache/ring_buffer/`)
+  3. Populates the 48h Himawari + ECMWF + causal FIRMS local ring buffer (`cache/ring_buffer/`)
+  4. Optionally backfills station `pred_history` with 1-Stage (`stage1_ensemble`) + 2-Stage Strict LOSO (`ensemble`)
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 import pandas as pd
+from scipy.spatial import cKDTree
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -30,12 +32,23 @@ from src.export.station_outputs import (
     build_stations_history_7d_payload,
     build_stations_latest_payload,
     match_stations_to_grid_cells,
+    station_preds_to_sid_map,
 )
 from src.features.pipeline import DYN_FEATURE_COLUMNS, assemble_and_cache_snapshot
 from src.features.ring_buffer import LocalRingBuffer
 from src.geo_constants import TOPO_SOLAR_COLUMNS
-from src.inference.cycle_runner import predict_cycle_from_sequence, resolve_active_manifests
+from src.inference.cycle_runner import (
+    predict_cycle_from_sequence,
+    resolve_active_manifests,
+    resolve_stage2_manifest,
+)
+from src.inference.stage2_runner import (
+    build_station_residual_table,
+    load_or_build_stage2_grid_graph,
+    run_stage2_station_loso,
+)
 from src.ingest.air4thai import history_json_to_dataframe, sync_air4thai_7d
+from src.ingest.firms import load_or_refresh_firms
 from src.ingest.himawari9 import fetch_himawari_snapshot, find_latest_available_cycle
 from src.ingest.openmeteo_ecmwf import extract_ecmwf_hourly_snapshot, fetch_ecmwf_full_bbox
 from src.storage.r2 import R2Storage
@@ -112,9 +125,12 @@ def run_bootstrap(
         sync_static_meta(r2, r2_cfg, m_cfg, existing_manifest, models_sha, force=True)
         logger.info("Static metadata synced to R2.")
 
+    local_cache_dir = PROJECT_ROOT / p_cfg["runtime"]["local_cache_dir"]
+
     # 1. Air4Thai Historical Backfill
     latest_station_ts: Optional[str] = None
     cell_map: Dict[str, int] = {}
+    meta_df = pd.DataFrame()
     hist_df = pd.DataFrame()
     hist_payload: Optional[Dict[str, Any]] = None
     if run_air4thai:
@@ -164,7 +180,7 @@ def run_bootstrap(
         r2.put_json(keys["latest_manifest"], manifest, cache_control=cc["latest"], compress=False)
         existing_manifest = manifest
 
-    # 2. 48-hour Himawari + ECMWF Ring Buffer Bootstrap
+    # 2. 48-hour Himawari + ECMWF + FIRMS Ring Buffer Bootstrap
     if run_ring_buffer:
         h_cfg = p_cfg["himawari"]
         latest_cycle = find_latest_available_cycle(
@@ -175,6 +191,7 @@ def run_bootstrap(
             bucket_h9=str(h_cfg.get("bucket_h9", "noaa-himawari9")),
             bucket_h8=str(h_cfg.get("bucket_h8", "noaa-himawari8")),
             region=str(h_cfg.get("region", "us-east-1")),
+            prefer_hourly=bool(h_cfg.get("prefer_hourly", False)),
         )
         if latest_cycle is None:
             raise RuntimeError("No recent Himawari cycle available on S3.")
@@ -182,14 +199,32 @@ def run_bootstrap(
         start_date = (latest_cycle - pd.Timedelta(hours=hours_back + 6)).strftime("%Y-%m-%d")
         end_date = latest_cycle.strftime("%Y-%m-%d")
         ecmwf_payload = fetch_ecmwf_full_bbox(p_cfg, start_date=start_date, end_date=end_date)
+        hotspots_df = load_or_refresh_firms(
+            pipeline_cfg=p_cfg,
+            r2=r2,
+            r2_key=keys.get("latest_firms"),
+            cache_control=cc["latest"],
+            local_cache_path=local_cache_dir / "firms_72h.parquet",
+            now_utc=latest_cycle,
+            lookback_days_override=5,
+        )
 
-        ring_dir = PROJECT_ROOT / p_cfg["runtime"]["local_cache_dir"] / "ring_buffer"
+        ring_dir = local_cache_dir / "ring_buffer"
         eff_max_age = max(float(p_cfg["sequence"].get("ring_buffer_max_hours", 54)), float(hours_back) + 6.0)
         ring = LocalRingBuffer(ring_dir, max_age_hours=eff_max_age)
-        existing_snaps = [ts for ts, _ in ring.list_snapshots()]
+        existing_snaps = [
+            ts for ts, p in ring.list_snapshots()
+            if ring.snapshot_has_columns(p, DYN_FEATURE_COLUMNS)
+        ]
 
         grid_lats = master_df["centroid_lat"].to_numpy(dtype=np.float64)
         grid_lons = master_df["centroid_lon"].to_numpy(dtype=np.float64)
+        grid_xy_km = np.column_stack([
+            master_df["utm_x"].to_numpy(dtype=np.float64) / 1000.0,
+            master_df["utm_y"].to_numpy(dtype=np.float64) / 1000.0,
+        ])
+        grid_tree = cKDTree(grid_xy_km)
+
         cadence_h = float(p_cfg["sequence"]["cadence_hours"])
         n_slots = int(round(hours_back / cadence_h))
         slots = [latest_cycle - pd.Timedelta(hours=cadence_h * k) for k in range(n_slots, 0, -1)]
@@ -233,7 +268,17 @@ def run_bootstrap(
                     region=str(h_cfg.get("region", "us-east-1")),
                 )
                 ecmwf_snap_df = extract_ecmwf_hourly_snapshot(ecmwf_payload, cycle)
-                assemble_and_cache_snapshot(cycle, sat_raw, ecmwf_snap_df, master_df, ring, p_cfg)
+                assemble_and_cache_snapshot(
+                    cycle,
+                    sat_raw,
+                    ecmwf_snap_df,
+                    master_df,
+                    ring,
+                    p_cfg,
+                    hotspots_df=hotspots_df,
+                    grid_xy_km=grid_xy_km,
+                    grid_tree=grid_tree,
+                )
                 existing_snaps.append(cycle)
                 added_cnt += 1
                 logger.info("[%d/%d] Bootstrapped slot: %s (elapsed %.1fs)", idx, len(slots), cycle.isoformat(), time.perf_counter() - t_rb)
@@ -248,9 +293,9 @@ def run_bootstrap(
         if added_cnt == 0 and cached_cnt == 0:
             raise RuntimeError("Ring buffer bootstrap produced zero snapshots.")
 
-    # 3. Historical Station Prediction Backfill (`pred_history` in stations/history_7d.json.gz)
+    # 3. Historical Station Prediction Backfill (`stage1_ensemble` + Strict LOSO Stage-2 `ensemble`)
     if backfill_preds_hours > 0:
-        ring_dir = PROJECT_ROOT / p_cfg["runtime"]["local_cache_dir"] / "ring_buffer"
+        ring_dir = local_cache_dir / "ring_buffer"
         seq_cfg = p_cfg["sequence"]
         eff_max_age = max(float(seq_cfg.get("ring_buffer_max_hours", 54)), float(hours_back) + 6.0)
         ring = LocalRingBuffer(ring_dir, max_age_hours=eff_max_age)
@@ -271,7 +316,8 @@ def run_bootstrap(
                 if "station_id" in st and "lat" in st and "lon" in st
             ]
             if meta_rows:
-                cell_map = match_stations_to_grid_cells(pd.DataFrame(meta_rows), master_df, grid_spec)
+                meta_df = pd.DataFrame(meta_rows)
+                cell_map = match_stations_to_grid_cells(meta_df, master_df, grid_spec)
         if not cell_map:
             logger.warning("Skipping pred_history backfill: no station metadata available.")
             return
@@ -290,10 +336,24 @@ def run_bootstrap(
         cell_to_local_pos = {c: i for i, c in enumerate(unique_station_cells)}
         local_cell_map = {sid: cell_to_local_pos[c] for sid, c in cell_map.items()}
 
+        s2_cfg = m_cfg.get("stage2") or {}
+        stage2_enabled = bool(s2_cfg.get("enabled", False))
+        s2_graph: Optional[Dict[str, Any]] = None
+        if stage2_enabled and not meta_df.empty:
+            s2_graph = load_or_build_stage2_grid_graph(
+                master_df=master_df,
+                stations_meta_df=meta_df,
+                station_cell_map=cell_map,
+                cache_path=local_cache_dir / "stage2_grid_graph.npz",
+                k_pool=int(s2_cfg.get("k_pool", 24)),
+                max_dist_km=float(s2_cfg.get("max_dist_km", 200.0)),
+            )
+
         models_root = PROJECT_ROOT / p_cfg["runtime"]["local_models_dir"]
         cutoff_ts = snaps[-1][0] - pd.Timedelta(hours=int(backfill_preds_hours))
         target_snaps = [(ts, p) for ts, p in snaps if ts >= cutoff_ts]
 
+        n_cells_total = len(master_df)
         updated_slots = 0
         for idx, (snap_ts, snap_path) in enumerate(target_snaps, start=1):
             resolved_models = resolve_active_manifests(snap_ts, models_root, p_cfg, m_cfg)
@@ -309,7 +369,7 @@ def run_bootstrap(
                 cadence_hours=float(seq_cfg["cadence_hours"]),
                 tolerance_hours=float(seq_cfg["tolerance_hours"]),
             )
-            ensemble_preds, per_model_preds, _, _, _ = predict_cycle_from_sequence(
+            stage1_sub, per_model_sub, _, _, _ = predict_cycle_from_sequence(
                 cycle_utc=snap_ts,
                 seq_dyn_raw=seq_dyn_raw,
                 seq_mask=seq_mask,
@@ -320,17 +380,55 @@ def run_bootstrap(
                 m_cfg=m_cfg,
                 target_cell_indices=target_idx_arr,
             )
+            per_model_sub["stage1_ensemble"] = stage1_sub
+
+            station_ensemble_override: Optional[Dict[str, Dict[str, float]]] = None
+            s2_manifest = resolve_stage2_manifest(snap_ts, models_root, p_cfg, m_cfg) if stage2_enabled else None
+            if s2_manifest is not None and s2_graph is not None:
+                stage1_full = {}
+                for q_key, arr in stage1_sub.items():
+                    buf = np.zeros(n_cells_total, dtype=np.float32)
+                    buf[target_idx_arr] = arr
+                    stage1_full[q_key] = buf
+
+                nbr_raw, nbr_active = build_station_residual_table(
+                    station_ids=s2_graph["station_ids"],
+                    station_cell_map=cell_map,
+                    station_elev_m=s2_graph["station_elev_m"],
+                    cycle_utc=snap_ts,
+                    history_7d_df=hist_df,
+                    pred_history=(hist_payload or {}).get("pred_history"),
+                    stage1_raw_preds=stage1_full,
+                    cloud_occluded_flag=snap_feats["cloud_occluded_flag"],
+                    max_lag_hours=float(s2_cfg.get("max_lag_hours", 6.0)),
+                )
+                s2_stn_preds, local_s2_map, _ = run_stage2_station_loso(
+                    cycle_utc=snap_ts,
+                    models_root=models_root,
+                    p_cfg=p_cfg,
+                    m_cfg=m_cfg,
+                    graph=s2_graph,
+                    nbr_raw_table=nbr_raw,
+                    nbr_active_mask=nbr_active,
+                    stage1_raw_preds=stage1_full,
+                    latest_dyn=snap_feats,
+                    master_df=master_df,
+                    station_cell_map=cell_map,
+                )
+                station_ensemble_override = station_preds_to_sid_map(local_s2_map, s2_stn_preds)
+
             hist_payload = build_stations_history_7d_payload(
                 history_7d_df=hist_df,
                 existing_payload=hist_payload,
                 station_cell_map=local_cell_map,
-                ensemble_preds=ensemble_preds,
-                per_model_preds=per_model_preds,
+                ensemble_preds=stage1_sub,
+                per_model_preds=per_model_sub,
                 grid_ts_utc=snap_ts,
                 retention_days=int(r2_cfg["r2"].get("retention_days", 7)),
+                station_ensemble_override=station_ensemble_override,
             )
             updated_slots += 1
-            del snap_feats, seq_dyn_raw, seq_mask, ensemble_preds, per_model_preds
+            del snap_feats, seq_dyn_raw, seq_mask, stage1_sub, per_model_sub
             gc.collect()
             logger.info("[%d/%d] Backfilled pred_history for %s", idx, len(target_snaps), snap_ts.isoformat())
 

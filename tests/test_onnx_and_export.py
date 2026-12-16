@@ -366,7 +366,9 @@ def test_onnx_inference_blending_and_r2_export(tmp_path: Path):
 
 def test_configured_models_resolve_day_and_night():
     from src.config import load_all_configs
+    from src.inference.cycle_runner import resolve_stage2_manifest
     from src.jobs.run_all import _resolve_active_manifests
+    from src.jobs.sync_models import find_missing_model_manifests
 
     cfgs = load_all_configs()
     models_root = PROJECT_ROOT / cfgs["pipeline"]["runtime"]["local_models_dir"]
@@ -374,16 +376,18 @@ def test_configured_models_resolve_day_and_night():
         return
 
     expected = {"ir_pinball", "ir_hybrid", "temporal_ir_net", "st_sat_gnn"}
-    day_res = _resolve_active_manifests(
-        pd.Timestamp("2026-12-14 06:00:00+00:00"), models_root, cfgs["pipeline"], cfgs["models"]
-    )
-    night_res = _resolve_active_manifests(
-        pd.Timestamp("2026-12-14 15:00:00+00:00"), models_root, cfgs["pipeline"], cfgs["models"]
-    )
+    day_ts = pd.Timestamp("2026-12-14 06:00:00+00:00")
+    night_ts = pd.Timestamp("2026-12-14 15:00:00+00:00")
+    day_res = _resolve_active_manifests(day_ts, models_root, cfgs["pipeline"], cfgs["models"])
+    night_res = _resolve_active_manifests(night_ts, models_root, cfgs["pipeline"], cfgs["models"])
     assert {r[0] for r in day_res} == expected
     assert all(r[2] == "day" for r in day_res)
     assert {r[0] for r in night_res} == expected
     assert all(r[2] == "night" for r in night_res)
+
+    assert resolve_stage2_manifest(day_ts, models_root, cfgs["pipeline"], cfgs["models"]) is not None
+    assert resolve_stage2_manifest(night_ts, models_root, cfgs["pipeline"], cfgs["models"]) is not None
+    assert find_missing_model_manifests(models_root, cfgs["models"]) == []
 
 
 def test_runtime_cqr_calibration_and_non_crossing():
@@ -454,3 +458,247 @@ def test_runtime_cqr_calibration_and_non_crossing():
     )
     assert manifest["cqr_calibration"]["target_coverage"] == 0.80
     assert manifest["cqr_calibration"]["ensemble_applied"]["c_high"] == 3.0
+    assert manifest["paths"]["latest_firms"] == "v1/latest/firms_72h.json.gz"
+
+
+def _write_dummy_stage2_onnx(path: Path, k_neighbors: int = 10) -> None:
+    from src.inference.stage2_runner import STAGE2_EDGE_COLS, STAGE2_NBR_COLS, STAGE2_QUERY_COLS
+
+    prior_q = helper.make_tensor_value_info("prior_q_raw", TensorProto.FLOAT, [None, 3])
+    x_q = helper.make_tensor_value_info("x_query", TensorProto.FLOAT, [None, len(STAGE2_QUERY_COLS)])
+    x_n = helper.make_tensor_value_info("x_nbr", TensorProto.FLOAT, [None, k_neighbors, len(STAGE2_NBR_COLS)])
+    edge = helper.make_tensor_value_info("edge_feat", TensorProto.FLOAT, [None, k_neighbors, len(STAGE2_EDGE_COLS)])
+    n_val = helper.make_tensor_value_info("nbr_valid", TensorProto.FLOAT, [None, k_neighbors])
+    output = helper.make_tensor_value_info("output", TensorProto.FLOAT, [None, 3])
+
+    # Output = prior_q_raw + [ -0.5, +1.0, +0.5 ] * mean(nbr_valid) (exact Pure-Sink when nbr_valid == 0)
+    inits = [
+        helper.make_tensor("delta_vec", TensorProto.FLOAT, [1, 3], [-0.5, 1.0, 0.5]),
+        helper.make_tensor("zero_w", TensorProto.FLOAT, [1], [0.0]),
+        helper.make_tensor("axes_1", TensorProto.INT64, [1], [1]),
+    ]
+    nodes = [
+        helper.make_node("ReduceMean", inputs=["x_query"], outputs=["qm"], axes=[1], keepdims=0),
+        helper.make_node("ReduceMean", inputs=["x_nbr"], outputs=["nm"], axes=[1, 2], keepdims=0),
+        helper.make_node("ReduceMean", inputs=["edge_feat"], outputs=["em"], axes=[1, 2], keepdims=0),
+        helper.make_node("Add", inputs=["qm", "nm"], outputs=["z0"]),
+        helper.make_node("Add", inputs=["z0", "em"], outputs=["z1"]),
+        helper.make_node("Mul", inputs=["z1", "zero_w"], outputs=["z_zero"]),
+        helper.make_node("ReduceSum", inputs=["nbr_valid", "axes_1"], outputs=["n_cnt"], keepdims=0),
+        helper.make_node("Add", inputs=["n_cnt", "z_zero"], outputs=["n_cnt_safe"]),
+        helper.make_node("Unsqueeze", inputs=["n_cnt_safe", "axes_1"], outputs=["n_cnt_2d"]),
+        helper.make_node("Mul", inputs=["n_cnt_2d", "delta_vec"], outputs=["shift"]),
+        helper.make_node("Add", inputs=["prior_q_raw", "shift"], outputs=["output"]),
+    ]
+    graph = helper.make_graph(
+        nodes, "DummyStage2Net", [prior_q, x_q, x_n, edge, n_val], [output], initializer=inits
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 9
+    onnx.checker.check_model(model)
+    onnx.save(model, str(path))
+
+
+def test_stage2_runner_loso_puresink_and_dual_export(tmp_path: Path):
+    import pyproj
+    from src.config import load_all_configs
+    from src.export.station_outputs import station_preds_to_sid_map
+    from src.inference.stage2_runner import (
+        STAGE2_NBR_COLS,
+        STAGE2_QUERY_COLS,
+        build_station_residual_table,
+        load_or_build_stage2_grid_graph,
+        run_stage2_full_grid,
+        run_stage2_station_loso,
+    )
+
+    h, w = 5, 5
+    n_cells = h * w
+    grid_row = np.arange(n_cells, dtype=np.int32) // w
+    grid_col = np.arange(n_cells, dtype=np.int32) % w
+    ux = 600000.0 + grid_col * 2000.0
+    uy = 1560000.0 - grid_row * 2000.0
+    lons, lats = pyproj.Transformer.from_crs("EPSG:32647", "EPSG:4326", always_xy=True).transform(ux, uy)
+    elevs = np.where((grid_row == 2) & (grid_col == 2), 900.0, 50.0).astype(np.float32)
+
+    master_df = pd.DataFrame({
+        "grid_id": [f"G_{i:04d}" for i in range(n_cells)],
+        "centroid_lat": lats,
+        "centroid_lon": lons,
+        "utm_x": ux,
+        "utm_y": uy,
+        "grid_row": grid_row,
+        "grid_col": grid_col,
+        "region": ["central"] * n_cells,
+        "elevation_m": elevs,
+        "tpi_index": np.zeros(n_cells, dtype=np.float32),
+        "relief_m": np.full(n_cells, 10.0, dtype=np.float32),
+        "slope_deg": np.ones(n_cells, dtype=np.float32),
+        "dist_coast_km": np.full(n_cells, 50.0, dtype=np.float32),
+    })
+
+    # S1 @ cell 0, S2 @ cell 1 (2 km from S1 -> excluded in Strict LOSO >=3km), S3 @ cell 24 (~11.3 km away)
+    stn_cells = {"S1": 0, "S2": 1, "S3": 24}
+    meta_df = pd.DataFrame([
+        {"station_id": sid, "lat": float(lats[c]), "lon": float(lons[c]), "region": "central"}
+        for sid, c in stn_cells.items()
+    ])
+    graph_cache = tmp_path / "stage2_grid_graph.npz"
+    graph = load_or_build_stage2_grid_graph(master_df, meta_df, stn_cells, cache_path=graph_cache, k_pool=24, max_dist_km=200.0)
+    assert graph_cache.exists()
+    # Ridge barrier between cell 0 (50m) and cell 24 (50m) crosses cell 12 (900m) -> ~0.85 km
+    idx_s3 = graph["station_ids"].index("S3")
+    slot_s3 = int(np.flatnonzero(graph["cell_nbr_station_idx"][0] == idx_s3)[0])
+    assert graph["cell_edge_base"][0, slot_s3, 7] > 0.5
+
+    # Verify O(1) raster ridge barrier matches pure cKDTree bit-exact
+    from scipy.spatial import cKDTree
+    from src.inference.stage2_runner import _build_dem_raster_lookup, compute_ridge_barriers_for_pairs
+    cell_xy_km = np.column_stack([ux / 1000.0, uy / 1000.0])
+    m_tree = cKDTree(cell_xy_km)
+    r_lkp = _build_dem_raster_lookup(master_df)
+    b_tree = compute_ridge_barriers_for_pairs(cell_xy_km[:5], elevs[:5], cell_xy_km[20:25], elevs[20:25], m_tree, elevs, raster_lookup=None)
+    b_fast = compute_ridge_barriers_for_pairs(cell_xy_km[:5], elevs[:5], cell_xy_km[20:25], elevs[20:25], m_tree, elevs, raster_lookup=r_lkp)
+    assert np.allclose(b_tree, b_fast, atol=1e-6)
+
+    # Verify real station UTM coords are used (station offset 500m from cell center -> dist > 0.4 km)
+    off_lon, off_lat = pyproj.Transformer.from_crs("EPSG:32647", "EPSG:4326", always_xy=True).transform(ux[0] + 500.0, uy[0])
+    off_meta = pd.DataFrame([{"station_id": "S_OFF", "lat": float(off_lat), "lon": float(off_lon)}])
+    g_off = load_or_build_stage2_grid_graph(master_df, off_meta, {"S_OFF": 0}, k_pool=4, max_dist_km=200.0)
+    assert 0.45 <= float(g_off["cell_nbr_dist_km"][0, 0]) <= 0.55
+    # Second load hits cache cleanly
+    graph_cached = load_or_build_stage2_grid_graph(master_df, meta_df, stn_cells, cache_path=graph_cache, k_pool=24, max_dist_km=200.0)
+    assert graph_cached["station_hash"] == graph["station_hash"]
+
+    cycle_utc = pd.Timestamp("2026-12-16 06:00:00+00:00")
+    stage1_preds = {
+        "p10": np.full(n_cells, 12.0, dtype=np.float32),
+        "p50": np.full(n_cells, 20.0, dtype=np.float32),
+        "p90": np.full(n_cells, 30.0, dtype=np.float32),
+    }
+    latest_dyn = {
+        "cloud_occluded_flag": np.zeros(n_cells, dtype=np.float32),
+        "imputed_flag": np.zeros(n_cells, dtype=np.float32),
+        "cloud_cover_pct": np.full(n_cells, 20.0, dtype=np.float32),
+        "blh_m": np.full(n_cells, 600.0, dtype=np.float32),
+        "wind_speed_10m": np.full(n_cells, 2.5, dtype=np.float32),
+        "wind_u10": np.full(n_cells, 2.0, dtype=np.float32),
+        "wind_v10": np.full(n_cells, 1.5, dtype=np.float32),
+        "dewpoint_depression": np.full(n_cells, 6.0, dtype=np.float32),
+        "humidity_mean_surround": np.full(n_cells, 65.0, dtype=np.float32),
+        "hotspot_upwind_frp_200km_48h": np.zeros(n_cells, dtype=np.float32),
+    }
+
+    hist_df = pd.DataFrame([
+        {"station_id": "S1", "timestamp_utc": cycle_utc, "pm25": 35.0, "pm10": 50.0},
+        {"station_id": "S2", "timestamp_utc": cycle_utc - pd.Timedelta(hours=3), "pm25": 30.0, "pm10": 45.0},
+        {"station_id": "S3", "timestamp_utc": cycle_utc, "pm25": 28.0, "pm10": 42.0},
+        {"station_id": "S3", "timestamp_utc": cycle_utc - pd.Timedelta(hours=6), "pm25": 22.0, "pm10": 35.0},
+    ])
+    pred_hist = {
+        "S2": {"ts": [int((cycle_utc - pd.Timedelta(hours=3)).timestamp())], "models": {"stage1_ensemble": [18.0]}},
+        "S3": {"ts": [int((cycle_utc - pd.Timedelta(hours=6)).timestamp())], "models": {"stage1_ensemble": [19.0]}},
+    }
+    nbr_raw, nbr_active = build_station_residual_table(
+        graph["station_ids"], stn_cells, graph["station_elev_m"], cycle_utc,
+        hist_df, pred_hist, stage1_preds, latest_dyn["cloud_occluded_flag"],
+    )
+    assert nbr_active.tolist() == [True, True, True]
+
+    # Create mock Stage-2 ONNX bundle
+    s2_dir = tmp_path / "models" / "stage2_assimilator" / "exp_2km_full_ecmwf_air4thai_day_pm25" / "onnx"
+    s2_dir.mkdir(parents=True)
+    _write_dummy_stage2_onnx(s2_dir / "fold_0.onnx", k_neighbors=10)
+    s2_manifest = {
+        "arch_key": "stage2_assimilator",
+        "regime": "day",
+        "folds": [{
+            "fold": 0,
+            "onnx_file": "fold_0.onnx",
+            "query_scaler": {
+                "columns": list(STAGE2_QUERY_COLS),
+                "binary_mask": [c in ("cloud_occluded_flag", "imputed_flag") for c in STAGE2_QUERY_COLS],
+                "center": [0.0] * len(STAGE2_QUERY_COLS),
+                "scale": [1.0] * len(STAGE2_QUERY_COLS),
+                "clip_value": 10.0,
+            },
+            "nbr_center": [0.0] * len(STAGE2_NBR_COLS),
+            "nbr_scale": [1.0] * len(STAGE2_NBR_COLS),
+        }],
+    }
+    (s2_dir / "onnx_manifest.json").write_text(json.dumps(s2_manifest), encoding="utf-8")
+
+    p_cfg = {"runtime": {"timezone": "Asia/Bangkok", "day_start_hour": 6, "day_end_hour": 18}}
+    m_cfg = {
+        "pollutant": "pm25", "provider": "Air4Thai", "feature_set": "full_ecmwf", "resolution": "2km",
+        "ensemble": {"clip_min": 0.0, "clip_max": 1000.0},
+        "stage2": {
+            "enabled": True, "suite_subdir": "stage2_assimilator", "routing": "day_night",
+            "k_neighbors": 10, "k_pool": 24, "max_dist_km": 200.0,
+            "min_excl_km_grid": 0.0, "min_excl_km_eval": 3.0, "max_lag_hours": 6.0, "batch_size": 16,
+            "cqr": {"target_coverage": 0.80, "day": {"c_low": 0.0, "c_high": 0.0}, "night": {"c_low": 0.0, "c_high": 0.0}},
+        },
+    }
+
+    # Grid mode (min_excl_km=0.0 -> all 3 stations used -> p50 = 20 + 3 = 23)
+    grid_preds, grid_diag = run_stage2_full_grid(
+        cycle_utc, tmp_path / "models", p_cfg, m_cfg, graph, nbr_raw, nbr_active, stage1_preds, latest_dyn, master_df
+    )
+    assert grid_diag["mean_active_nbrs"] == 3.0
+    assert np.allclose(grid_preds["p50"], 23.0)
+
+    # Strict LOSO (S1 excludes self + S2 at 2km -> only S3 -> p50 = 21.0; S3 excludes self -> S1 & S2 -> p50 = 22.0)
+    loso_preds, local_map, loso_diag = run_stage2_station_loso(
+        cycle_utc, tmp_path / "models", p_cfg, m_cfg, graph, nbr_raw, nbr_active, stage1_preds, latest_dyn, master_df, stn_cells
+    )
+    assert loso_diag["mean_active_nbrs"] < grid_diag["mean_active_nbrs"]
+    assert np.isclose(loso_preds["p50"][local_map["S1"]], 21.0)
+    assert np.isclose(loso_preds["p50"][local_map["S3"]], 22.0)
+
+    # Pure-Sink fallback (0 active stations -> stage2 p50 == stage1 p50)
+    zero_active = np.zeros(len(graph["station_ids"]), dtype=bool)
+    sink_preds, sink_diag = run_stage2_full_grid(
+        cycle_utc, tmp_path / "models", p_cfg, m_cfg, graph, nbr_raw, zero_active, stage1_preds, latest_dyn, master_df
+    )
+    assert sink_diag["mean_active_nbrs"] == 0.0
+    assert np.allclose(sink_preds["p50"], stage1_preds["p50"])
+
+    # Dual 1-Stage (stage1_ensemble) + 2-Stage (ensemble) output check across grid_pack, admin_summary, stations
+    per_model = {"stage1_ensemble": stage1_preds}
+    grid_spec = {"width": w, "height": h, "dx": 2000.0, "dy": -2000.0, "origin_x": 600000.0, "origin_y_top": 1560000.0}
+    _, chs = pack_grid_channels(grid_preds, per_model, grid_row, grid_col, h, w)
+    ch_names = {c["name"] for c in chs}
+    assert {"ensemble_p50", "ensemble_p10", "ensemble_p90", "stage1_ensemble_p50", "stage1_ensemble_p10", "stage1_ensemble_p90"}.issubset(ch_names)
+
+    admin = build_admin_summary(master_df, grid_preds, per_model, cycle_utc)
+    assert "ensemble" in admin["models"] and "stage1_ensemble" in admin["models"]
+
+    sid_override = station_preds_to_sid_map(local_map, loso_preds)
+    st_latest = build_stations_latest_payload(
+        meta_df, hist_df.iloc[[0, 2]], stn_cells, master_df, grid_preds, per_model, cycle_utc,
+        station_ensemble_override=sid_override,
+    )
+    s1_rec = [s for s in st_latest["stations"] if s["station_id"] == "S1"][0]
+    assert s1_rec["predicted"]["ensemble"]["p50"] == 21.0
+    assert s1_rec["predicted"]["models"]["stage1_ensemble"]["p50"] == 20.0
+
+    hist_payload = build_stations_history_7d_payload(
+        hist_df, None, stn_cells, grid_preds, per_model, cycle_utc, station_ensemble_override=sid_override,
+    )
+    assert "ensemble" in hist_payload["model_eval_7d"] and "stage1_ensemble" in hist_payload["model_eval_7d"]
+
+    # Real onnx_v4 Stage-2 parity + Pure-Sink check if models/onnx/stage2_assimilator exists locally
+    real_cfgs = load_all_configs()
+    real_models_root = PROJECT_ROOT / real_cfgs["pipeline"]["runtime"]["local_models_dir"]
+    if (real_models_root / "stage2_assimilator").exists():
+        real_preds, _ = run_stage2_full_grid(
+            cycle_utc, real_models_root, real_cfgs["pipeline"], real_cfgs["models"],
+            graph, nbr_raw, nbr_active, stage1_preds, latest_dyn, master_df,
+        )
+        assert np.all(np.isfinite(real_preds["p50"]))
+        assert np.all(real_preds["p10"] <= real_preds["p50"]) and np.all(real_preds["p50"] <= real_preds["p90"])
+        real_sink, _ = run_stage2_full_grid(
+            cycle_utc, real_models_root, real_cfgs["pipeline"], real_cfgs["models"],
+            graph, nbr_raw, zero_active, stage1_preds, latest_dyn, master_df,
+        )
+        assert np.allclose(real_sink["p50"], stage1_preds["p50"], atol=1e-4)

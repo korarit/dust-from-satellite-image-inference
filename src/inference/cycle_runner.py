@@ -12,9 +12,46 @@ import pandas as pd
 from src.features.pipeline import DYN_FEATURE_COLUMNS
 from src.geo_constants import TOPO_SOLAR_COLUMNS
 from src.inference.ensemble import apply_cqr_to_preds, blend_predictions, resolve_cqr_margins
-from src.inference.onnx_runner import discover_model_manifest, resolve_regime, run_onnx_model_bundle
+from src.inference.onnx_runner import (
+    discover_model_manifest,
+    discover_stage2_manifest,
+    resolve_regime,
+    run_onnx_model_bundle,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_stage2_manifest(
+    cycle_utc: pd.Timestamp,
+    models_root: Path,
+    p_cfg: Dict[str, Any],
+    m_cfg: Dict[str, Any],
+) -> Optional[Path]:
+    """Resolves the Stage-2 ONNX manifest for `cycle_utc` when `stage2.enabled` is true."""
+    s2_cfg = m_cfg.get("stage2") or {}
+    if not s2_cfg.get("enabled", False):
+        return None
+    rt_cfg = p_cfg["runtime"]
+    regime = resolve_regime(
+        cycle_utc,
+        routing=str(s2_cfg.get("routing", "day_night")),
+        tz=rt_cfg["timezone"],
+        day_start_hour=int(rt_cfg["day_start_hour"]),
+        day_end_hour=int(rt_cfg["day_end_hour"]),
+    )
+    manifest_path = discover_stage2_manifest(
+        models_root=models_root,
+        suite_subdir=str(s2_cfg.get("suite_subdir", "stage2_assimilator")),
+        regime=regime,
+        pollutant=str(m_cfg.get("pollutant", "pm25")),
+        provider=str(m_cfg.get("provider", "Air4Thai")),
+        feature_set=str(m_cfg.get("feature_set", "full_ecmwf")),
+        resolution=str(m_cfg.get("resolution", "2km")),
+    )
+    if manifest_path is None:
+        logger.warning("Stage-2 ONNX bundle not found for regime=%s under %s; falling back to Stage-1.", regime, models_root)
+    return manifest_path
 
 
 def resolve_active_manifests(

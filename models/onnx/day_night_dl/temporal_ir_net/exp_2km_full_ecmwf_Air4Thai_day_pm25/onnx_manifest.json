@@ -82,7 +82,10 @@
     "cloud_cover_pct",
     "blh_m",
     "dewpoint_depression",
-    "bt13_minus_t2m"
+    "bt13_minus_t2m",
+    "hotspot_count_100km_24h",
+    "hotspot_log_frp_100km_24h",
+    "hotspot_upwind_frp_200km_48h"
   ],
   "roles": {
     "all_cols": [
@@ -140,7 +143,10 @@
       "cloud_cover_pct",
       "blh_m",
       "dewpoint_depression",
-      "bt13_minus_t2m"
+      "bt13_minus_t2m",
+      "hotspot_count_100km_24h",
+      "hotspot_log_frp_100km_24h",
+      "hotspot_upwind_frp_200km_48h"
     ],
     "static_cols": [
       "elevation_m",
@@ -199,7 +205,10 @@
       "cloud_cover_pct",
       "blh_m",
       "dewpoint_depression",
-      "bt13_minus_t2m"
+      "bt13_minus_t2m",
+      "hotspot_count_100km_24h",
+      "hotspot_log_frp_100km_24h",
+      "hotspot_upwind_frp_200km_48h"
     ],
     "binary_cols": [
       "temporal_delta_valid",
@@ -258,7 +267,10 @@
       "cloud_cover_pct",
       "blh_m",
       "dewpoint_depression",
-      "bt13_minus_t2m"
+      "bt13_minus_t2m",
+      "hotspot_count_100km_24h",
+      "hotspot_log_frp_100km_24h",
+      "hotspot_upwind_frp_200km_48h"
     ],
     "dyn_binary_cols": [
       "temporal_delta_valid",
@@ -309,30 +321,33 @@
       "cloud_cover_pct",
       "blh_m",
       "dewpoint_depression",
-      "bt13_minus_t2m"
+      "bt13_minus_t2m",
+      "hotspot_count_100km_24h",
+      "hotspot_log_frp_100km_24h",
+      "hotspot_upwind_frp_200km_48h"
     ]
   },
   "opset_version": 17,
   "max_parity_diff": 1.1444091796875e-05,
-  "total_onnx_mb": 3.7482,
-  "total_pt_mb": 11.1387,
-  "generated_at": "2026-12-12T12:56:42.918807+00:00",
+  "total_onnx_mb": 3.7515,
+  "total_pt_mb": 11.1425,
+  "generated_at": "2026-12-16T13:34:24.615505+00:00",
   "folds": [
     {
       "fold": 0,
       "onnx_file": "fold_0.onnx",
-      "pt_ckpt_path": "/content/drive/MyDrive/dust_project/outputs_v3/pm25/models/day_night_dl/temporal_ir_net/exp_2km_full_ecmwf_air4thai_day_pm25/fold_0.pt",
-      "pt_file_mb": 3.7135,
-      "onnx_file_mb": 1.2494,
-      "n_params": 317569,
-      "best_val_mae": 5.467785835266113,
+      "pt_ckpt_path": "/content/drive/MyDrive/dust_project/outputs_v4/pm25/models/day_night_dl/temporal_ir_net/exp_2km_full_ecmwf_air4thai_day_pm25/fold_0.pt",
+      "pt_file_mb": 3.7148,
+      "onnx_file_mb": 1.2505,
+      "n_params": 317857,
+      "best_val_mae": 5.306400775909424,
       "input_specs": [
         {
           "name": "x_dyn",
           "shape": [
             null,
             17,
-            47
+            50
           ],
           "dtype": "float32"
         },
@@ -359,7 +374,7 @@
       ],
       "parity_source": "real_oot_data",
       "parity_max_abs_diff": 1.1444091796875e-05,
-      "parity_rmse_diff": 4.463588084036019e-06,
+      "parity_rmse_diff": 1.1444091796875e-05,
       "scalers": {
         "dyn_scaler": {
           "columns": [
@@ -409,7 +424,10 @@
             "cloud_cover_pct",
             "blh_m",
             "dewpoint_depression",
-            "bt13_minus_t2m"
+            "bt13_minus_t2m",
+            "hotspot_count_100km_24h",
+            "hotspot_log_frp_100km_24h",
+            "hotspot_upwind_frp_200km_48h"
           ],
           "binary_mask": [
             false,
@@ -449,6 +467,9 @@
             true,
             true,
             true,
+            false,
+            false,
+            false,
             false,
             false,
             false,
@@ -507,7 +528,10 @@
             94.0,
             255.0,
             4.399999618530273,
-            -16.685108184814453
+            -16.685108184814453,
+            4.0,
+            2.867898941040039,
+            0.8117333054542542
           ],
           "scale": [
             20.642181396484375,
@@ -556,7 +580,10 @@
             70.0,
             690.0,
             5.700000762939453,
-            32.58027648925781
+            32.58027648925781,
+            20.0,
+            4.719658851623535,
+            2.0323619842529297
           ],
           "clip_value": 10.0
         },
@@ -582,24 +609,24 @@
             false
           ],
           "center": [
-            5.0,
-            -2.342836618423462,
-            1.059999942779541,
-            0.033900000154972076,
-            -0.05000000074505806,
-            10.5,
-            8.5,
-            142.39999389648438
+            6.233938217163086,
+            0.15876896679401398,
+            2.5554380416870117,
+            0.002366279950365424,
+            -0.01739414595067501,
+            2.505140781402588,
+            22.16533088684082,
+            27.91706657409668
           ],
           "scale": [
-            21.700000762939453,
-            8.953161239624023,
-            0.7200000286102295,
-            1.4036999940872192,
-            1.4193000793457031,
-            7.000000476837158,
-            9.899999618530273,
-            70.0
+            60.805965423583984,
+            1.8501179218292236,
+            1.0167996883392334,
+            0.024560924619436264,
+            0.04454123228788376,
+            1.5585558414459229,
+            10.936716079711914,
+            220.61593627929688
           ],
           "clip_value": 10.0
         }
@@ -608,18 +635,18 @@
     {
       "fold": 1,
       "onnx_file": "fold_1.onnx",
-      "pt_ckpt_path": "/content/drive/MyDrive/dust_project/outputs_v3/pm25/models/day_night_dl/temporal_ir_net/exp_2km_full_ecmwf_air4thai_day_pm25/fold_1.pt",
-      "pt_file_mb": 3.7034,
-      "onnx_file_mb": 1.2494,
-      "n_params": 317569,
-      "best_val_mae": 5.7351226806640625,
+      "pt_ckpt_path": "/content/drive/MyDrive/dust_project/outputs_v4/pm25/models/day_night_dl/temporal_ir_net/exp_2km_full_ecmwf_air4thai_day_pm25/fold_1.pt",
+      "pt_file_mb": 3.7046,
+      "onnx_file_mb": 1.2505,
+      "n_params": 317857,
+      "best_val_mae": 5.684031009674072,
       "input_specs": [
         {
           "name": "x_dyn",
           "shape": [
             null,
             17,
-            47
+            50
           ],
           "dtype": "float32"
         },
@@ -645,7 +672,7 @@
         null
       ],
       "parity_source": "real_oot_data",
-      "parity_max_abs_diff": 7.62939453125e-06,
+      "parity_max_abs_diff": 1.1444091796875e-05,
       "parity_rmse_diff": 3.814697265625e-06,
       "scalers": {
         "dyn_scaler": {
@@ -696,7 +723,10 @@
             "cloud_cover_pct",
             "blh_m",
             "dewpoint_depression",
-            "bt13_minus_t2m"
+            "bt13_minus_t2m",
+            "hotspot_count_100km_24h",
+            "hotspot_log_frp_100km_24h",
+            "hotspot_upwind_frp_200km_48h"
           ],
           "binary_mask": [
             false,
@@ -736,6 +766,9 @@
             true,
             true,
             true,
+            false,
+            false,
+            false,
             false,
             false,
             false,
@@ -794,7 +827,10 @@
             95.0,
             265.0,
             4.399999618530273,
-            -16.983972549438477
+            -16.983972549438477,
+            4.0,
+            2.839663028717041,
+            0.7873410582542419
           ],
           "scale": [
             20.69921875,
@@ -843,7 +879,10 @@
             69.0,
             665.0,
             5.600000381469727,
-            32.9164924621582
+            32.9164924621582,
+            18.0,
+            4.657382965087891,
+            1.977731466293335
           ],
           "clip_value": 10.0
         },
@@ -869,24 +908,24 @@
             false
           ],
           "center": [
-            3.5999999046325684,
-            -3.70001220703125,
-            1.0099999904632568,
-            -0.0885000005364418,
-            0.03790000081062317,
-            9.699999809265137,
-            8.800000190734863,
-            140.39999389648438
+            6.233938217163086,
+            0.22364795207977295,
+            2.5216140747070312,
+            0.0023264146875590086,
+            -0.017977295443415642,
+            2.672553777694702,
+            23.443931579589844,
+            26.82219123840332
           ],
           "scale": [
-            11.899999618530273,
-            7.589654922485352,
-            0.7199999690055847,
-            1.4003000259399414,
-            1.3686000108718872,
-            7.600000381469727,
-            9.000012397766113,
-            55.0
+            33.75178146362305,
+            1.6188526153564453,
+            0.93361496925354,
+            0.022483617067337036,
+            0.06117099151015282,
+            1.6587307453155518,
+            9.413568496704102,
+            111.11312103271484
           ],
           "clip_value": 10.0
         }
@@ -895,18 +934,18 @@
     {
       "fold": 2,
       "onnx_file": "fold_2.onnx",
-      "pt_ckpt_path": "/content/drive/MyDrive/dust_project/outputs_v3/pm25/models/day_night_dl/temporal_ir_net/exp_2km_full_ecmwf_air4thai_day_pm25/fold_2.pt",
-      "pt_file_mb": 3.7218,
-      "onnx_file_mb": 1.2494,
-      "n_params": 317569,
-      "best_val_mae": 5.492453098297119,
+      "pt_ckpt_path": "/content/drive/MyDrive/dust_project/outputs_v4/pm25/models/day_night_dl/temporal_ir_net/exp_2km_full_ecmwf_air4thai_day_pm25/fold_2.pt",
+      "pt_file_mb": 3.7231,
+      "onnx_file_mb": 1.2505,
+      "n_params": 317857,
+      "best_val_mae": 5.3733367919921875,
       "input_specs": [
         {
           "name": "x_dyn",
           "shape": [
             null,
             17,
-            47
+            50
           ],
           "dtype": "float32"
         },
@@ -932,7 +971,7 @@
         null
       ],
       "parity_source": "real_oot_data",
-      "parity_max_abs_diff": 7.62939453125e-06,
+      "parity_max_abs_diff": 9.5367431640625e-06,
       "parity_rmse_diff": 3.814697265625e-06,
       "scalers": {
         "dyn_scaler": {
@@ -983,7 +1022,10 @@
             "cloud_cover_pct",
             "blh_m",
             "dewpoint_depression",
-            "bt13_minus_t2m"
+            "bt13_minus_t2m",
+            "hotspot_count_100km_24h",
+            "hotspot_log_frp_100km_24h",
+            "hotspot_upwind_frp_200km_48h"
           ],
           "binary_mask": [
             false,
@@ -1023,6 +1065,9 @@
             true,
             true,
             true,
+            false,
+            false,
+            false,
             false,
             false,
             false,
@@ -1081,7 +1126,10 @@
             94.0,
             270.0,
             4.399999618530273,
-            -16.753910064697266
+            -16.753910064697266,
+            4.0,
+            2.890371799468994,
+            0.8181054592132568
           ],
           "scale": [
             20.528167724609375,
@@ -1130,7 +1178,10 @@
             70.0,
             675.0,
             5.699999809265137,
-            32.64377975463867
+            32.64377975463867,
+            19.0,
+            4.689786911010742,
+            2.0019986629486084
           ],
           "clip_value": 10.0
         },
@@ -1156,24 +1207,24 @@
             false
           ],
           "center": [
-            5.0,
-            -2.8423078060150146,
-            1.059999942779541,
-            -0.02459999918937683,
-            0.003100000089034438,
-            10.399999618530273,
-            9.300000190734863,
-            142.6999969482422
+            6.039515972137451,
+            0.031660716980695724,
+            2.5143353939056396,
+            0.002661864971742034,
+            -0.01970202848315239,
+            2.57775616645813,
+            23.854167938232422,
+            29.140968322753906
           ],
           "scale": [
-            19.899999618530273,
-            9.396798133850098,
-            0.7300000190734863,
-            1.3065999746322632,
-            1.461300015449524,
-            7.400000095367432,
-            13.700000762939453,
-            37.5
+            41.68383026123047,
+            1.2887887954711914,
+            0.8889920711517334,
+            0.019910261034965515,
+            0.0612485334277153,
+            1.813826084136963,
+            10.040777206420898,
+            112.9277114868164
           ],
           "clip_value": 10.0
         }

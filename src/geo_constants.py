@@ -92,6 +92,16 @@ ECMWF_DERIVED_FEATURE_COLUMNS: List[str] = [
     "bt13_minus_t2m",
 ]
 
+HOTSPOT_V4_COLUMNS: List[str] = [
+    "hotspot_count_100km_24h",
+    "hotspot_log_frp_100km_24h",
+    "hotspot_upwind_frp_200km_48h",
+]
+
+HOTSPOT_V41_COLUMNS: List[str] = [
+    "hotspot_upwind_frp_200km_48h",
+]
+
 FULL_ECMWF_COLUMNS: List[str] = (
     SAT_BT_COLUMNS
     + SAT_BTD_COLUMNS
@@ -103,6 +113,7 @@ FULL_ECMWF_COLUMNS: List[str] = (
     + AUXILIARY_FEATURE_COLUMNS
     + ECMWF_BONUS_FEATURE_COLUMNS
     + ECMWF_DERIVED_FEATURE_COLUMNS
+    + HOTSPOT_V4_COLUMNS
 )
 
 BINARY_FLAG_COLUMNS: Tuple[str, ...] = tuple(AUXILIARY_FEATURE_COLUMNS)

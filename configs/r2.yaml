@@ -20,6 +20,7 @@ keys:
   latest_overlay_png: "v1/latest/overlay_3857.png"
   latest_admin_summary: "v1/latest/admin_summary.json.gz"
   latest_ecmwf: "v1/latest/ecmwf_025deg.json.gz"
+  latest_firms: "v1/latest/firms_72h.json.gz"
   stations_latest: "v1/stations/latest.json.gz"
   stations_history_7d: "v1/stations/history_7d.json.gz"
   history_grid_prefix: "v1/history/grid"

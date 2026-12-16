@@ -8,7 +8,7 @@ import pandas as pd
 
 
 def build_models_registry(models_cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Creates static/semi-static registry describing all configured inference models."""
+    """Creates static/semi-static registry describing all configured Stage-1 and Stage-2 models."""
     items = []
     for m in models_cfg.get("models", []):
         items.append({
@@ -19,14 +19,38 @@ def build_models_registry(models_cfg: Dict[str, Any]) -> Dict[str, Any]:
             "has_quantiles": bool(m.get("has_quantiles", False)),
             "configured_weight": float(m.get("weight", 0.0)),
             "enabled": bool(m.get("enabled", True)),
-            "oot_mae_ref_2026_12_9": m.get("oot_mae_ref"),
+            "oot_mae_ref_2026_12_16": m.get("oot_mae_ref"),
             "cqr": m.get("cqr"),
         })
+    items.append({
+        "name": "stage1_ensemble",
+        "suite_subdir": "stage1_blend",
+        "pipeline_key": "stage1_ensemble",
+        "routing": "day_night",
+        "has_quantiles": True,
+        "configured_weight": 1.0,
+        "enabled": True,
+        "role": "1-Stage Prod-4 baseline comparison",
+    })
+    s2_cfg = models_cfg.get("stage2") or {}
+    stage2_meta = {
+        "enabled": bool(s2_cfg.get("enabled", False)),
+        "suite_subdir": s2_cfg.get("suite_subdir", "stage2_assimilator"),
+        "routing": s2_cfg.get("routing", "day_night"),
+        "k_neighbors": int(s2_cfg.get("k_neighbors", 10)),
+        "k_pool": int(s2_cfg.get("k_pool", 24)),
+        "max_dist_km": float(s2_cfg.get("max_dist_km", 200.0)),
+        "min_excl_km_grid": float(s2_cfg.get("min_excl_km_grid", 0.0)),
+        "min_excl_km_eval": float(s2_cfg.get("min_excl_km_eval", 3.0)),
+        "oot_mae_ref_2026_12_16": s2_cfg.get("oot_mae_ref"),
+        "cqr": s2_cfg.get("cqr"),
+    }
     return {
         "schema_version": "1.0",
         "pollutant": models_cfg.get("pollutant", "pm25"),
         "quantiles": [0.10, 0.50, 0.90],
         "models": items,
+        "stage2": stage2_meta,
     }
 
 
@@ -83,6 +107,7 @@ def build_latest_manifest(
     retention_days: int = 7,
     now_utc: Optional[pd.Timestamp] = None,
     cqr_info: Optional[Dict[str, Any]] = None,
+    stage2_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Builds the atomic `v1/latest/manifest.json` pointer updated last on R2."""
     prev = existing_manifest or {}
@@ -116,6 +141,7 @@ def build_latest_manifest(
             "latest_overlay_png": r2_keys["latest_overlay_png"],
             "latest_admin_summary": r2_keys["latest_admin_summary"],
             "latest_ecmwf": r2_keys["latest_ecmwf"],
+            "latest_firms": r2_keys.get("latest_firms", "v1/latest/firms_72h.json.gz"),
             "stations_latest": r2_keys["stations_latest"],
             "stations_history_7d": r2_keys["stations_history_7d"],
             "latest_history_grid": history_grid_key or (prev.get("paths") or {}).get("latest_history_grid"),
@@ -126,4 +152,5 @@ def build_latest_manifest(
         "overlay_bounds_wgs84": overlay_bounds or prev.get("overlay_bounds_wgs84"),
         "national_kpis": national_summary or prev.get("national_kpis"),
         "cqr_calibration": cqr_info if cqr_info is not None else prev.get("cqr_calibration"),
+        "stage2": stage2_info if stage2_info is not None else prev.get("stage2"),
     }

@@ -21,6 +21,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.config import R2Credentials
 from src.geo_constants import FULL_ECMWF_COLUMNS, TOPO_SOLAR_COLUMNS
+from src.ingest.firms import empty_firms_dataframe
 from src.jobs import bootstrap, run_all
 from src.storage.r2 import R2Storage
 
@@ -221,6 +222,7 @@ def test_run_pipeline_end_to_end_and_skip_grid_preserves_preds(tmp_path: Path, m
         patch.object(run_all, "sync_air4thai_7d", return_value=(fake_meta, fake_live, fake_hist, True)),
         patch.object(run_all, "find_latest_available_cycle", return_value=ts_cycle),
         patch.object(run_all, "load_or_refresh_ecmwf", return_value=(fake_ecmwf, True)),
+        patch.object(run_all, "load_or_refresh_firms", return_value=empty_firms_dataframe()),
         patch.object(run_all, "fetch_himawari_snapshot", return_value=fake_sat),
     ):
         run_all.run_pipeline(mode="all", dry_run_dir=r2_out)
@@ -237,6 +239,7 @@ def test_run_pipeline_end_to_end_and_skip_grid_preserves_preds(tmp_path: Path, m
     assert st_latest["grid_ts_utc"] == ts_cycle.isoformat()
     assert st_latest["stations"][0]["predicted"] is not None
     assert "ir_pinball" in st_latest["stations"][0]["predicted"]["models"]
+    assert "stage1_ensemble" in st_latest["stations"][0]["predicted"]["models"]
     assert st_latest["stations"][0]["observed"]["pm25"] == 30.0
 
     manifest = json.loads((r2_out / "v1/latest/manifest.json").read_text(encoding="utf-8"))
@@ -272,6 +275,7 @@ def test_run_pipeline_end_to_end_and_skip_grid_preserves_preds(tmp_path: Path, m
     with (
         patch.object(run_all, "find_latest_available_cycle", return_value=ts_later),
         patch.object(run_all, "load_or_refresh_ecmwf", return_value=(fake_ecmwf_2, False)),
+        patch.object(run_all, "load_or_refresh_firms", return_value=empty_firms_dataframe()),
         patch.object(run_all, "fetch_himawari_snapshot", return_value=fake_sat),
     ):
         run_all.run_pipeline(mode="grid_only", dry_run_dir=r2_out)
@@ -303,6 +307,7 @@ def test_run_bootstrap_standalone_and_cli_separation(tmp_path: Path, monkeypatch
         patch.object(bootstrap, "sync_air4thai_7d", return_value=(fake_meta, fake_live, fake_hist, True)),
         patch.object(bootstrap, "find_latest_available_cycle", side_effect=[ts_latest, ts_m6, ts_m3]),
         patch.object(bootstrap, "fetch_ecmwf_full_bbox", return_value=fake_ecmwf),
+        patch.object(bootstrap, "load_or_refresh_firms", return_value=empty_firms_dataframe()),
         patch.object(bootstrap, "fetch_himawari_snapshot", return_value=fake_sat),
     ):
         bootstrap.run_bootstrap(hours_back=6, backfill_days=7, dry_run_dir=r2_out)
@@ -320,6 +325,28 @@ def test_run_bootstrap_standalone_and_cli_separation(tmp_path: Path, monkeypatch
 
     snap_files = sorted((tmp_path / "cache" / "ring_buffer").glob("snap_*.npz"))
     assert len(snap_files) == 2
+
+    # Legacy 47-col v3 snapshot at ts_m6 must be rebuilt (not skipped) to include 50-col FIRMS schema
+    from src.features.pipeline import DYN_FEATURE_COLUMNS
+    from src.features.ring_buffer import LocalRingBuffer
+    from src.geo_constants import HOTSPOT_V4_COLUMNS
+
+    rb = LocalRingBuffer(tmp_path / "cache" / "ring_buffer")
+    legacy_cols = [c for c in DYN_FEATURE_COLUMNS if c not in set(HOTSPOT_V4_COLUMNS)]
+    legacy_feats = {c: np.full(20, 1.0, dtype=np.float32) for c in legacy_cols}
+    legacy_feats["_raw_bt_b13"] = np.full(20, 289.0, dtype=np.float32)
+    legacy_feats["_raw_btd_15_13"] = np.full(20, -1.0, dtype=np.float32)
+    rb.save_snapshot(ts_m6, legacy_feats, legacy_cols)
+    assert rb.snapshot_has_columns(snap_files[0], DYN_FEATURE_COLUMNS) is False
+
+    with (
+        patch.object(bootstrap, "find_latest_available_cycle", side_effect=[ts_latest, ts_m6, ts_m3]),
+        patch.object(bootstrap, "fetch_ecmwf_full_bbox", return_value=fake_ecmwf),
+        patch.object(bootstrap, "load_or_refresh_firms", return_value=empty_firms_dataframe()),
+        patch.object(bootstrap, "fetch_himawari_snapshot", return_value=fake_sat),
+    ):
+        bootstrap.run_bootstrap(hours_back=6, backfill_days=7, run_air4thai=False, sync_meta=False, dry_run_dir=r2_out)
+    assert rb.snapshot_has_columns(snap_files[0], DYN_FEATURE_COLUMNS) is True
 
     # Backfill pred_history across cached ring-buffer slots (1 day slot + 1 night slot)
     for reg in ("day", "night"):

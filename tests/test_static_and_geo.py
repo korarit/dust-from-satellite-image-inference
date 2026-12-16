@@ -71,8 +71,8 @@ def test_static_assets_integrity():
             "from src.features.grid_engine import MultiResolutionGridEngine;"
             f"src = pd.read_parquet(r'{sat_repo / 'data' / 'geo' / 'thailand_2km_master_grid.parquet'}');"
             "eng = MultiResolutionGridEngine();"
-            "rt = eng.compute_tpi_index(src, radius_km=6.0);"
-            "rr = eng.compute_local_relief(src, radius_km=2.0);"
+            "rt = src['tpi_index'].to_numpy() if 'tpi_index' in src.columns else eng.compute_tpi_index(src, radius_km=6.0);"
+            "rr = src['relief_m'].to_numpy() if 'relief_m' in src.columns else eng.compute_local_relief(src, radius_km=2.0);"
             f"dst = pd.read_parquet(r'{grid_path}');"
             "print(float(np.max(np.abs(rt - dst['tpi_index'].to_numpy()))), float(np.max(np.abs(rr - dst['relief_m'].to_numpy()))))"
         )

@@ -83,6 +83,50 @@ def discover_model_manifest(
     return None
 
 
+def discover_stage2_manifest(
+    models_root: Path,
+    suite_subdir: str = "stage2_assimilator",
+    regime: str = "day",
+    pollutant: str = "pm25",
+    provider: str = "Air4Thai",
+    feature_set: str = "full_ecmwf",
+    resolution: str = "2km",
+) -> Optional[Path]:
+    """
+    Locates Stage-2 assimilator `onnx_manifest.json` under
+    `models_root/<suite_subdir>/exp_*/onnx/onnx_manifest.json` (or `exp_*/onnx_manifest.json`).
+    """
+    suite_dir = Path(models_root) / suite_subdir
+    if not suite_dir.exists():
+        return None
+    prov_low = provider.lower()
+    reg_low = regime.lower()
+    pol_low = pollutant.lower()
+    fs_low = feature_set.lower()
+    res_low = resolution.lower()
+
+    exact_prefix = f"exp_{res_low}_{fs_low}_{prov_low}_{reg_low}_{pol_low}"
+    fallback_candidates: List[Path] = []
+    for exp_dir in sorted(suite_dir.iterdir()):
+        if not exp_dir.is_dir():
+            continue
+        for cand in (exp_dir / "onnx" / "onnx_manifest.json", exp_dir / "onnx_manifest.json"):
+            if not cand.exists():
+                continue
+            if exp_dir.name.lower() == exact_prefix:
+                return cand
+            fallback_candidates.append(cand)
+
+    for cand in fallback_candidates:
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            if str(data.get("regime", "")).lower() == reg_low and str(data.get("arch_key", "")).lower() == "stage2_assimilator":
+                return cand
+        except Exception:
+            continue
+    return None
+
+
 def _extract_quantiles(
     raw_out: np.ndarray,
     loss_name: str,
@@ -184,6 +228,10 @@ def run_onnx_model_bundle(
 
     model_dyn_cols = list(roles.get("dynamic_cols", []))
     dyn_idx = _resolve_col_indices(dyn_cols_order, model_dyn_cols) if model_dyn_cols else np.empty(0, dtype=np.int64)
+    dyn_is_identity = (len(dyn_idx) == len(dyn_cols_order)) and np.array_equal(
+        dyn_idx, np.arange(len(dyn_cols_order), dtype=np.int64)
+    )
+    is_full_grid = target_cell_indices is None
 
     lag_slots: Optional[np.ndarray] = None
     anchor_cells: Optional[np.ndarray] = None
@@ -247,7 +295,7 @@ def run_onnx_model_bundle(
         fold_raw_chunks: List[np.ndarray] = []
         for start in range(0, n_eval, batch_size):
             end = min(start + batch_size, n_eval)
-            b_idx = eval_idx[start:end]
+            b_idx = None if is_full_grid else eval_idx[start:end]
             feed: Dict[str, np.ndarray] = {}
 
             if input_mode == "tabular":
@@ -256,8 +304,13 @@ def run_onnx_model_bundle(
                 if "x_bin" in active_inputs:
                     feed["x_bin"] = x_bin_all[start:end]
             else:
-                b_dyn = dyn_scaler.transform(seq_dyn_raw[b_idx][:, :, dyn_idx])
-                b_mask = seq_mask[b_idx]
+                if is_full_grid:
+                    b_raw_dyn = seq_dyn_raw[start:end] if dyn_is_identity else seq_dyn_raw[start:end, :, dyn_idx]
+                    b_mask = seq_mask[start:end]
+                else:
+                    b_raw_dyn = seq_dyn_raw[b_idx][:, :, dyn_idx]
+                    b_mask = seq_mask[b_idx]
+                b_dyn = dyn_scaler.transform(b_raw_dyn)
                 b_dyn *= b_mask[:, :, None]
                 if "x_dyn" in active_inputs:
                     feed["x_dyn"] = b_dyn
@@ -268,9 +321,10 @@ def run_onnx_model_bundle(
 
                 if input_mode == "spatiotemporal_graph":
                     assert cell_nbr_pos is not None and cell_edge_feat is not None and cell_edge_valid is not None
-                    b_nbr_pos = cell_nbr_pos[b_idx]
+                    g_sel = slice(start, end) if is_full_grid else b_idx
+                    b_nbr_pos = cell_nbr_pos[g_sel]
                     safe_pos = np.maximum(b_nbr_pos, 0)
-                    b_valid_edge = cell_edge_valid[b_idx]
+                    b_valid_edge = cell_edge_valid[g_sel]
                     b_nbr_x = anchor_scaled[safe_pos] * b_valid_edge[:, :, None, None]
                     b_nbr_m = anchor_mask_lags[safe_pos] * b_valid_edge[:, :, None]
                     if "x_nbr" in active_inputs:
@@ -278,7 +332,7 @@ def run_onnx_model_bundle(
                     if "nbr_mask" in active_inputs:
                         feed["nbr_mask"] = b_nbr_m.astype(np.float32)
                     if "edge_feat" in active_inputs:
-                        feed["edge_feat"] = cell_edge_feat[b_idx]
+                        feed["edge_feat"] = cell_edge_feat[g_sel]
 
             out_arr = sess.run([out_name], feed)[0]
             fold_raw_chunks.append(np.asarray(out_arr, dtype=np.float32))

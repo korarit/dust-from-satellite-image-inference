@@ -55,6 +55,17 @@ air4thai:
   history_concurrency: 4
   request_delay_sec: 0.15
 
+firms:
+  schema_mode: "v4_3feat"
+  bbox: [95.0, 4.5, 108.0, 23.0]
+  lookback_days: 3
+  cache_ttl_hours: 3.0
+  sources:
+    - "VIIRS_NOAA20_NRT"
+    - "VIIRS_NOAA21_NRT"
+    - "MODIS_NRT"
+  timeout_sec: 25
+
 sequence:
   seq_len: 17
   cadence_hours: 3.0
