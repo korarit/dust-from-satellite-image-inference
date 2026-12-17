@@ -15,7 +15,7 @@ import pyproj
 import requests
 from scipy.spatial import cKDTree
 
-from src.config import load_dotenv_file
+from src.config import ASSETS_DIR, load_dotenv_file
 from src.storage.r2 import R2Storage
 
 logger = logging.getLogger(__name__)
@@ -341,6 +341,137 @@ def load_or_refresh_firms(
     return empty_firms_dataframe()
 
 
+class RegionalDEMRaster:
+    """
+    O(1) lat/lon elevation & mountain ridge-barrier sampler covering Thailand + upwind
+    neighbors (4°-23°N, 95°-108°E), aligned 1:1 with `enrich_matrix_dem_and_hotspots.py`.
+    """
+
+    def __init__(
+        self,
+        elev_m: np.ndarray,
+        lat_min: float,
+        lat_max: float,
+        lon_min: float,
+        lon_max: float,
+        step_deg: float,
+    ) -> None:
+        self.elev_m = np.asarray(elev_m, dtype=np.float32)
+        self.height, self.width = self.elev_m.shape
+        self.lat_min = float(lat_min)
+        self.lat_max = float(lat_max)
+        self.lon_min = float(lon_min)
+        self.lon_max = float(lon_max)
+        self.step_deg = float(step_deg)
+
+    @classmethod
+    def from_npz(cls, path: Path) -> "RegionalDEMRaster":
+        with np.load(path, allow_pickle=False) as z:
+            return cls(
+                elev_m=z["elev_m"].astype(np.float32),
+                lat_min=float(z["lat_min"].item()),
+                lat_max=float(z["lat_max"].item()),
+                lon_min=float(z["lon_min"].item()),
+                lon_max=float(z["lon_max"].item()),
+                step_deg=float(z["step_deg"].item()),
+            )
+
+    @classmethod
+    def from_master_grid(cls, master_grid_df: pd.DataFrame, step_deg: float = 0.02) -> Optional["RegionalDEMRaster"]:
+        if master_grid_df is None or master_grid_df.empty or "elevation_m" not in master_grid_df.columns:
+            return None
+        lat_col = "centroid_lat" if "centroid_lat" in master_grid_df.columns else "lat"
+        lon_col = "centroid_lon" if "centroid_lon" in master_grid_df.columns else "lon"
+        if lat_col not in master_grid_df.columns or lon_col not in master_grid_df.columns:
+            return None
+        lats = pd.to_numeric(master_grid_df[lat_col], errors="coerce").to_numpy(dtype=np.float64)
+        lons = pd.to_numeric(master_grid_df[lon_col], errors="coerce").to_numpy(dtype=np.float64)
+        elev = pd.to_numeric(master_grid_df["elevation_m"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float32)
+        ok = np.isfinite(lats) & np.isfinite(lons)
+        if not np.any(ok):
+            return None
+        lats, lons, elev = lats[ok], lons[ok], elev[ok]
+        lat_min = math.floor(float(lats.min()) - step_deg)
+        lat_max = math.ceil(float(lats.max()) + step_deg)
+        lon_min = math.floor(float(lons.min()) - step_deg)
+        lon_max = math.ceil(float(lons.max()) + step_deg)
+        h = max(1, int(round((lat_max - lat_min) / step_deg)))
+        w = max(1, int(round((lon_max - lon_min) / step_deg)))
+        raster = np.zeros((h, w), dtype=np.float32)
+        rows = np.clip(np.floor((lat_max - lats) / step_deg).astype(np.int32), 0, h - 1)
+        cols = np.clip(np.floor((lons - lon_min) / step_deg).astype(np.int32), 0, w - 1)
+        np.maximum.at(raster, (rows, cols), elev)
+        return cls(raster, lat_min, lat_max, lon_min, lon_max, step_deg)
+
+    def sample_elev(self, lats: np.ndarray, lons: np.ndarray) -> np.ndarray:
+        lat_a = np.asarray(lats, dtype=np.float64)
+        lon_a = np.asarray(lons, dtype=np.float64)
+        in_b = (
+            (lat_a >= self.lat_min) & (lat_a <= self.lat_max)
+            & (lon_a >= self.lon_min) & (lon_a <= self.lon_max)
+        )
+        r = np.clip(np.floor((self.lat_max - lat_a) / self.step_deg).astype(np.int32), 0, self.height - 1)
+        c = np.clip(np.floor((lon_a - self.lon_min) / self.step_deg).astype(np.int32), 0, self.width - 1)
+        vals = self.elev_m[r, c].astype(np.float64)
+        return np.where(in_b, vals, 0.0)
+
+    def sample_ridge_barriers(
+        self,
+        src_lats: np.ndarray,
+        src_lons: np.ndarray,
+        src_elevs: np.ndarray,
+        dst_lats: np.ndarray,
+        dst_lons: np.ndarray,
+        dst_elevs: np.ndarray,
+        n_samples: int = 8,
+    ) -> np.ndarray:
+        s_lat = np.asarray(src_lats, dtype=np.float64)
+        s_lon = np.asarray(src_lons, dtype=np.float64)
+        d_lat = np.asarray(dst_lats, dtype=np.float64)
+        d_lon = np.asarray(dst_lons, dtype=np.float64)
+        if d_lat.size == 0:
+            return np.zeros(0, dtype=np.float64)
+        alphas = np.linspace(0.0, 1.0, int(n_samples) + 2, dtype=np.float64)[1:-1]
+        p_lat = s_lat[..., None] + alphas * (d_lat - s_lat)[..., None]
+        p_lon = s_lon[..., None] + alphas * (d_lon - s_lon)[..., None]
+        in_b = (
+            (p_lat >= self.lat_min) & (p_lat <= self.lat_max)
+            & (p_lon >= self.lon_min) & (p_lon <= self.lon_max)
+        )
+        r = np.clip(np.floor((self.lat_max - p_lat) / self.step_deg).astype(np.int32), 0, self.height - 1)
+        c = np.clip(np.floor((p_lon - self.lon_min) / self.step_deg).astype(np.int32), 0, self.width - 1)
+        path_elev = np.where(in_b, self.elev_m[r, c].astype(np.float64), 0.0)
+        max_path = np.max(path_elev, axis=-1)
+        endpoint_max = np.maximum(np.asarray(src_elevs, dtype=np.float64), np.asarray(dst_elevs, dtype=np.float64))
+        return np.maximum(0.0, max_path - endpoint_max)
+
+
+_CACHED_REGIONAL_DEM: Optional[RegionalDEMRaster] = None
+_CACHED_REGIONAL_DEM_PATH: Optional[Path] = None
+
+
+def load_regional_dem_raster(
+    regional_dem_path: Optional[Path] = None,
+    master_grid_df: Optional[pd.DataFrame] = None,
+) -> Optional[RegionalDEMRaster]:
+    global _CACHED_REGIONAL_DEM, _CACHED_REGIONAL_DEM_PATH
+    cand = Path(regional_dem_path) if regional_dem_path is not None else (ASSETS_DIR / "regional_dem_2km.npz")
+    if cand.exists() and cand.stat().st_size > 1000:
+        if _CACHED_REGIONAL_DEM is not None and _CACHED_REGIONAL_DEM_PATH == cand:
+            return _CACHED_REGIONAL_DEM
+        try:
+            dem = RegionalDEMRaster.from_npz(cand)
+            _CACHED_REGIONAL_DEM = dem
+            _CACHED_REGIONAL_DEM_PATH = cand
+            logger.info("Loaded regional DEM raster %s (%dx%d)", cand.name, dem.height, dem.width)
+            return dem
+        except Exception as exc:
+            logger.warning("Failed loading regional DEM %s (%s); falling back to master grid.", cand, exc)
+    if master_grid_df is not None:
+        return RegionalDEMRaster.from_master_grid(master_grid_df)
+    return None
+
+
 def compute_causal_hotspot_features(
     grid_lats: np.ndarray,
     grid_lons: np.ndarray,
@@ -354,6 +485,11 @@ def compute_causal_hotspot_features(
     master_grid_df: Optional[pd.DataFrame] = None,
     grid_xy_km: Optional[np.ndarray] = None,
     grid_tree: Optional[cKDTree] = None,
+    wind_u100: Optional[np.ndarray] = None,
+    wind_v100: Optional[np.ndarray] = None,
+    precip_mm: Optional[np.ndarray] = None,
+    regional_dem: Optional[RegionalDEMRaster] = None,
+    regional_dem_path: Optional[Path] = None,
     radius_local_km: float = 100.0,
     window_local_hours: float = 24.0,
     radius_upwind_km: float = 200.0,
@@ -367,11 +503,15 @@ def compute_causal_hotspot_features(
     Supports:
       - `schema_mode="v4_3feat"` (matches `onnx_v4` training):
           `hotspot_count_100km_24h`, `hotspot_log_frp_100km_24h`, `hotspot_upwind_frp_200km_48h`
-      - `schema_mode="v41_gaussian_1feat"` (matches `dust-prediction-satelite` commit `2d49b0a`):
+      - `schema_mode="v41_gaussian_1feat"` (matches `onnx_v5` training):
           `hotspot_upwind_frp_200km_48h` (Gaussian-plume ventilation-adjusted dispersion)
+      - `schema_mode="v6_physics_1feat"` (matches v6 `enrich_matrix_dem_and_hotspots.py`):
+          `hotspot_upwind_frp_200km_48h` (local vs nocturnal-decoupled far-field BLH,
+          DEM mountain ridge barrier, exp(-d/60)*10/(d+10), 100m elevated wind for d>30km,
+          far small-fire filter, rain washout)
     """
     mode = (schema_mode or "v4_3feat").strip().lower()
-    if mode not in ("v4_3feat", "v41_gaussian_1feat"):
+    if mode not in ("v4_3feat", "v41_gaussian_1feat", "v6_physics_1feat"):
         raise ValueError(f"Unsupported FIRMS schema_mode: {schema_mode!r}")
 
     n_cells = len(grid_lats)
@@ -480,6 +620,152 @@ def compute_causal_hotspot_features(
             "hotspot_count_100km_24h": count_arr,
             "hotspot_log_frp_100km_24h": np.log1p(frp_sum_arr).astype(np.float32),
             "hotspot_upwind_frp_200km_48h": np.log1p(upwind_score_arr).astype(np.float32),
+        }
+
+    if mode == "v6_physics_1feat":
+        blh_arr = np.asarray(blh_m, dtype=np.float64) if blh_m is not None else np.full(n_cells, 500.0, dtype=np.float64)
+        blh_eff = np.where(np.isfinite(blh_arr) & (blh_arr > 0.0), blh_arr, 500.0)
+        blh_denom_elev = np.maximum(blh_eff, 250.0)
+        blh_denom_bar = np.maximum(blh_eff, 400.0)
+        local_blh_factor_all = 1.0 / np.maximum(blh_eff / 500.0, 0.60)
+        far_mix_factor_all = np.minimum(1.0, blh_eff / 400.0)
+
+        if wind_u100 is not None and wind_v100 is not None:
+            u100_raw = np.asarray(wind_u100, dtype=np.float64)
+            v100_raw = np.asarray(wind_v100, dtype=np.float64)
+            ok100 = np.isfinite(u100_raw) & np.isfinite(v100_raw)
+            u_far_all = np.where(ok100, u100_raw, u10)
+            v_far_all = np.where(ok100, v100_raw, v10)
+        else:
+            u_far_all = u10
+            v_far_all = v10
+        far_fin = np.isfinite(u_far_all) & np.isfinite(v_far_all)
+        spd_far_all = np.where(
+            far_fin,
+            np.hypot(np.where(far_fin, u_far_all, 0.0), np.where(far_fin, v_far_all, 0.0)),
+            0.0,
+        )
+
+        if elevation_m is not None:
+            cell_elev = np.asarray(elevation_m, dtype=np.float64)
+            has_cell_elev = np.isfinite(cell_elev)
+        else:
+            cell_elev = np.full(n_cells, np.nan, dtype=np.float64)
+            has_cell_elev = np.zeros(n_cells, dtype=bool)
+
+        dem_raster = regional_dem
+        if dem_raster is None:
+            dem_raster = load_regional_dem_raster(regional_dem_path=regional_dem_path, master_grid_df=master_grid_df)
+
+        fire_lats = pd.to_numeric(causal_df["lat"], errors="coerce").to_numpy(dtype=np.float64)
+        fire_lons = pd.to_numeric(causal_df["lon"], errors="coerce").to_numpy(dtype=np.float64)
+        g_lats_f64 = np.asarray(grid_lats, dtype=np.float64)
+        g_lons_f64 = np.asarray(grid_lons, dtype=np.float64)
+
+        if "elevation_m" in causal_df.columns:
+            fire_elev = pd.to_numeric(causal_df["elevation_m"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        elif dem_raster is not None:
+            fire_elev = dem_raster.sample_elev(fire_lats, fire_lons)
+        elif np.any(has_cell_elev):
+            _, f_nn = tree.query(fire_xy, k=1)
+            fire_elev = np.where(has_cell_elev[f_nn], cell_elev[f_nn], 0.0)
+        else:
+            fire_elev = np.zeros(len(causal_df), dtype=np.float64)
+
+        upwind_score_arr = np.zeros(n_cells, dtype=np.float64)
+        decay_h = 24.0
+
+        for f_start in range(0, n_fires, chunk_sz):
+            f_end = min(f_start + chunk_sz, n_fires)
+            nbr_lists = tree.query_ball_point(fire_xy[f_start:f_end], r=float(radius_upwind_km))
+            for local_i, cells in enumerate(nbr_lists):
+                if not cells:
+                    continue
+                f_idx = f_start + local_i
+                frp_raw = float(fire_frp[f_idx])
+                if frp_raw <= 0.0:
+                    continue
+                c_idx = np.asarray(cells, dtype=np.int64)
+                dx = fire_xy[f_idx, 0] - cell_xy[c_idx, 0]
+                dy = fire_xy[f_idx, 1] - cell_xy[c_idx, 1]
+                d = np.sqrt(np.maximum(dx * dx + dy * dy, 1e-6))
+
+                # Filter noisy tiny fires beyond 80 km
+                if frp_raw < 5.0:
+                    keep = d <= 80.0
+                    if not np.any(keep):
+                        continue
+                    c_idx = c_idx[keep]
+                    dx = dx[keep]
+                    dy = dy[keep]
+                    d = d[keep]
+
+                age_h = (cycle_ts_sec - int(fire_ts[f_idx])) / 3600.0
+                is_far = d > 30.0
+                u_eff = np.where(is_far, u_far_all[c_idx], u10[c_idx])
+                v_eff = np.where(is_far, v_far_all[c_idx], v10[c_idx])
+                spd_eff = np.where(is_far, spd_far_all[c_idx], spd_all[c_idx])
+                calm = spd_eff < 0.3
+
+                cos_up = np.where(
+                    calm,
+                    0.0,
+                    np.maximum(0.0, (-u_eff * dx - v_eff * dy) / np.maximum(spd_eff * d, 1e-12)),
+                )
+                align_wind = cos_up * cos_up * cos_up
+                align = np.where(calm, np.where(d <= 30.0, 0.5, 0.0), align_wind)
+
+                # Short-circuit zero-aligned cells before advection & DEM ridge ray-cast
+                active = align > 1e-6
+                if not np.any(active):
+                    continue
+                c_idx = c_idx[active]
+                d = d[active]
+                spd_eff = spd_eff[active]
+                calm = calm[active]
+                align = align[active]
+
+                v_kmh = np.maximum(spd_eff * 3.6, 2.0)
+                t_trav = d / v_kmh
+                sigma_t = np.maximum(4.0, 0.4 * t_trav)
+                w_adv_wind = np.exp(-0.5 * ((age_h - t_trav) / sigma_t) ** 2) * math.exp(-age_h / decay_h)
+                w_adv = np.where(calm, math.exp(-age_h / 12.0), w_adv_wind)
+                w_dist = (10.0 / (d + 10.0)) * np.exp(-d / 60.0)
+
+                f_el = float(fire_elev[f_idx])
+                c_el = cell_elev[c_idx]
+                c_has_el = has_cell_elev[c_idx]
+                dz = np.where(c_has_el, np.maximum(0.0, c_el - f_el), 0.0)
+                w_elev = np.where(c_has_el, np.exp(-dz / blh_denom_elev[c_idx]), 1.0)
+
+                if dem_raster is not None and np.isfinite(fire_lats[f_idx]) and np.isfinite(fire_lons[f_idx]):
+                    h_bar = dem_raster.sample_ridge_barriers(
+                        src_lats=np.full(len(c_idx), fire_lats[f_idx], dtype=np.float64),
+                        src_lons=np.full(len(c_idx), fire_lons[f_idx], dtype=np.float64),
+                        src_elevs=np.full(len(c_idx), f_el, dtype=np.float64),
+                        dst_lats=g_lats_f64[c_idx],
+                        dst_lons=g_lons_f64[c_idx],
+                        dst_elevs=np.where(c_has_el, c_el, 0.0),
+                        n_samples=8,
+                    )
+                    w_barrier = np.exp(-h_bar / blh_denom_bar[c_idx])
+                else:
+                    w_barrier = 1.0
+
+                alpha_far = np.clip((d - 20.0) / 20.0, 0.0, 1.0)
+                w_blh = (1.0 - alpha_far) * local_blh_factor_all[c_idx] + alpha_far * far_mix_factor_all[c_idx]
+                w_spd = 1.0 / (np.maximum(spd_eff, 0.5) + 1.0)
+
+                upwind_score_arr[c_idx] += frp_raw * align * w_adv * w_dist * w_elev * w_barrier * w_blh * w_spd
+
+        if precip_mm is not None:
+            p_arr = np.maximum(np.nan_to_num(np.asarray(precip_mm, dtype=np.float64), nan=0.0), 0.0)
+            w_rain = np.exp(-0.5 * p_arr)
+        else:
+            w_rain = 1.0
+
+        return {
+            "hotspot_upwind_frp_200km_48h": np.log1p(np.maximum(upwind_score_arr * w_rain, 0.0)).astype(np.float32),
         }
 
     # v41_gaussian_1feat (matches dust-prediction-satelite commit 2d49b0a)

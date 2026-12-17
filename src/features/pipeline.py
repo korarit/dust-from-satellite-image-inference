@@ -8,12 +8,13 @@ import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
 
+from src.features.clear_sky_btd import ClearSkyBTDBaselineStore
 from src.features.imputer import apply_physics_fallback_imputation
 from src.features.ring_buffer import LocalRingBuffer
 from src.features.sat_physics import apply_solar_correction_to_btd13_07, attach_satellite_physics
 from src.features.weather_directional import attach_ecmwf_derived_features, interpolate_ecmwf_to_grid
-from src.geo_constants import FULL_ECMWF_COLUMNS, HOTSPOT_V4_COLUMNS, TOPO_SOLAR_COLUMNS
-from src.ingest.firms import compute_causal_hotspot_features
+from src.geo_constants import FULL_ECMWF_COLUMNS, HOTSPOT_V4_COLUMNS, SAT_BTD_ANOM_COLUMNS, TOPO_SOLAR_COLUMNS
+from src.ingest.firms import RegionalDEMRaster, compute_causal_hotspot_features
 
 DYN_FEATURE_COLUMNS: List[str] = [c for c in FULL_ECMWF_COLUMNS if c not in set(TOPO_SOLAR_COLUMNS)]
 
@@ -28,6 +29,9 @@ def assemble_and_cache_snapshot(
     hotspots_df: Optional[pd.DataFrame] = None,
     grid_xy_km: Optional[np.ndarray] = None,
     grid_tree: Optional[cKDTree] = None,
+    regional_dem: Optional[RegionalDEMRaster] = None,
+    btd_store: Optional[ClearSkyBTDBaselineStore] = None,
+    persist_btd: bool = True,
 ) -> Dict[str, np.ndarray]:
     """
     Executes the exact training-aligned feature assembly order for one satellite cycle
@@ -82,12 +86,47 @@ def assemble_and_cache_snapshot(
         master_grid_df=master_df,
         grid_xy_km=eff_grid_xy_km,
         grid_tree=grid_tree,
+        wind_u100=imputed.get("wind_u100"),
+        wind_v100=imputed.get("wind_v100"),
+        precip_mm=imputed.get("precip_mm"),
+        regional_dem=regional_dem,
     )
     imputed.update(firms_feats)
     n_cells = len(grid_lats)
     for col in HOTSPOT_V4_COLUMNS:
         if col not in imputed:
             imputed[col] = np.zeros(n_cells, dtype=np.float32)
+
+    # Strictly causal 14-day clear-sky IR BTD anomaly per pixel (compute BEFORE updating store)
+    rt_cfg = p_cfg.get("runtime") or {}
+    eff_btd_store = btd_store
+    if eff_btd_store is None:
+        eff_btd_store = ClearSkyBTDBaselineStore(
+            store_path=ring.cache_dir.parent / "clear_sky_btd_14d.npz",
+            n_cells=n_cells,
+            window_days=14,
+            day_start_ict=int(rt_cfg.get("day_start_hour", 6)),
+            day_end_ict=int(rt_cfg.get("day_end_hour", 18)),
+        )
+    btd_anoms = eff_btd_store.compute_anomaly(
+        cycle_utc=cycle_utc,
+        btd_15_13=imputed["btd_15_13"],
+        btd_13_11=imputed["btd_13_11"],
+        cloud_occluded_flag=imputed["cloud_occluded_flag"],
+    )
+    imputed.update(btd_anoms)
+    for col in SAT_BTD_ANOM_COLUMNS:
+        if col not in imputed:
+            imputed[col] = np.zeros(n_cells, dtype=np.float32)
+    eff_btd_store.update(
+        cycle_utc=cycle_utc,
+        bt_b13=imputed["bt_b13"],
+        btd_15_13=imputed["btd_15_13"],
+        btd_13_11=imputed["btd_13_11"],
+        cloud_occluded_flag=imputed["cloud_occluded_flag"],
+        cloud_cover_pct=imputed.get("cloud_cover_pct"),
+        persist=persist_btd,
+    )
 
     ring.save_snapshot(
         cycle_utc,

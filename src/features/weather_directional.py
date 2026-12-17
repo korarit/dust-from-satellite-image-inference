@@ -229,7 +229,10 @@ def interpolate_ecmwf_to_grid(
     w_loc = (1.0 / np.maximum(dists, 0.25)).astype(np.float32)
 
     features: Dict[str, np.ndarray] = {}
-    for col in ECMWF_BONUS_FEATURE_COLUMNS:
+    interp_cols = list(ECMWF_BONUS_FEATURE_COLUMNS) + [
+        c for c in ("wind_u100", "wind_v100") if c in ecmwf_snapshot_df.columns
+    ]
+    for col in interp_cols:
         if col not in ecmwf_snapshot_df.columns:
             features[col] = np.full(len(master_grid_df), np.nan, dtype=np.float32)
             continue

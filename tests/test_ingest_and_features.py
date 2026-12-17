@@ -368,8 +368,8 @@ def test_cross_repo_physics_and_ring_buffer_parity(tmp_path: Path):
         assert np.allclose(imputed["bt_b07"], ref_res["bt_b07"])
 
     # 3. Verify RingBuffer preserves raw NaN for BT13 (no 210K delta pollution!) & prunes > 3h
-    from src.geo_constants import HOTSPOT_V4_COLUMNS
-    for hc in HOTSPOT_V4_COLUMNS:
+    from src.geo_constants import HOTSPOT_V4_COLUMNS, SAT_BTD_ANOM_COLUMNS
+    for hc in HOTSPOT_V4_COLUMNS + SAT_BTD_ANOM_COLUMNS:
         imputed[hc] = np.zeros(n, dtype=np.float32)
     dyn_cols = [c for c in FULL_ECMWF_COLUMNS if c not in set(TOPO_SOLAR_COLUMNS)]
     rb = LocalRingBuffer(tmp_path / "rb", max_age_hours=54.0)
@@ -489,9 +489,10 @@ def test_firms_causal_features_and_ring_buffer_backward_compat(tmp_path: Path):
         df_fail = firms.load_or_refresh_firms(p_cfg_firms, local_cache_path=tmp_path / "firms.parquet", now_utc=cycle_utc)
         assert df_fail.empty and list(df_fail.columns) == list(firms.FIRMS_TABLE_COLUMNS)
 
-    # 4. Ring buffer backward compatibility with legacy v3 47-col snapshots (missing 3 FIRMS cols)
-    legacy_cols = [c for c in DYN_FEATURE_COLUMNS if c not in set(HOTSPOT_V4_COLUMNS)]
-    assert len(DYN_FEATURE_COLUMNS) == 50 and len(legacy_cols) == 47
+    # 4. Ring buffer backward compatibility with legacy v3 47-col snapshots (missing 3 FIRMS + 2 BTD anom cols)
+    from src.geo_constants import SAT_BTD_ANOM_COLUMNS
+    legacy_cols = [c for c in DYN_FEATURE_COLUMNS if c not in set(HOTSPOT_V4_COLUMNS + SAT_BTD_ANOM_COLUMNS)]
+    assert len(DYN_FEATURE_COLUMNS) == 52 and len(legacy_cols) == 47
     rb = LocalRingBuffer(tmp_path / "rb_legacy", max_age_hours=54.0)
     legacy_feats = {c: np.full(2, 1.5, dtype=np.float32) for c in legacy_cols}
     legacy_feats["_raw_bt_b13"] = np.full(2, 290.0, dtype=np.float32)
@@ -501,14 +502,116 @@ def test_firms_causal_features_and_ring_buffer_backward_compat(tmp_path: Path):
     assert rb.snapshot_has_columns(legacy_path, legacy_cols) is True
 
     loaded_legacy = rb.load_snapshot_dict(legacy_path, DYN_FEATURE_COLUMNS)
-    for hc in HOTSPOT_V4_COLUMNS:
+    for hc in HOTSPOT_V4_COLUMNS + SAT_BTD_ANOM_COLUMNS:
         assert np.all(loaded_legacy[hc] == 0.0) and loaded_legacy[hc].dtype == np.float32
 
     cur_feats = {c: np.full(2, 2.0, dtype=np.float32) for c in DYN_FEATURE_COLUMNS}
     seq_dyn, seq_mask, _ = rb.assemble_causal_sequence(cycle_utc, cur_feats, DYN_FEATURE_COLUMNS, seq_len=17, cadence_hours=3.0)
-    assert seq_dyn.shape == (2, 17, 50)
+    assert seq_dyn.shape == (2, 17, 52)
     assert seq_mask[:, -2].tolist() == [1.0, 1.0]
-    for hc in HOTSPOT_V4_COLUMNS:
+    for hc in HOTSPOT_V4_COLUMNS + SAT_BTD_ANOM_COLUMNS:
         idx_h = DYN_FEATURE_COLUMNS.index(hc)
         assert np.all(seq_dyn[:, -2, idx_h] == 0.0)
         assert np.all(np.isfinite(seq_dyn[:, -2, idx_h]))
+
+
+def test_firms_v6_physics_parity_and_clear_sky_btd_store(tmp_path: Path):
+    """Verifies v6_physics_1feat (ridge barrier, nocturnal far-field decoupling, 100m wind, rain washout)
+    plus exact numerical parity against dust-prediction-satelite and ClearSkyBTDBaselineStore."""
+    import pyproj
+    from src.features.clear_sky_btd import ClearSkyBTDBaselineStore
+    from src.ingest import firms
+
+    cycle_utc = pd.Timestamp("2026-03-16 09:00:00+00:00")
+    cycle_sec = int(cycle_utc.timestamp())
+
+    # Station at (18.80, 99.00); fire 140 km West (~97.67E) 19h ago (matches 2 m/s travel time)
+    cell_lats = np.array([18.80], dtype=np.float64)
+    cell_lons = np.array([99.00], dtype=np.float64)
+    to_utm = pyproj.Transformer.from_crs("EPSG:4326", "EPSG:32647", always_xy=True)
+    c_ux, c_uy = to_utm.transform(cell_lons, cell_lats)
+    f_ux, f_uy = to_utm.transform(np.array([97.67]), np.array([18.80]))
+
+    hotspots_df = pd.DataFrame({
+        "lat": [18.80],
+        "lon": [97.67],
+        "frp": np.array([80.0], dtype=np.float32),
+        "acq_ts_sec": np.array([cycle_sec - 19 * 3600], dtype=np.int64),
+        "ux_km": np.array([f_ux[0] / 1000.0], dtype=np.float32),
+        "uy_km": np.array([f_uy[0] / 1000.0], dtype=np.float32),
+        "elevation_m": np.array([300.0], dtype=np.float32),
+    })
+
+    # Flat vs 1500m mountain ridge barrier
+    flat_r = np.full((100, 200), 300.0, dtype=np.float32)
+    ridge_r = flat_r.copy()
+    ridge_r[:, 70:110] = 1800.0
+    dem_flat = firms.RegionalDEMRaster(flat_r, 18.0, 19.0, 97.0, 99.5, 0.0125)
+    dem_ridge = firms.RegionalDEMRaster(ridge_r, 18.0, 19.0, 97.0, 99.5, 0.0125)
+
+    common = dict(
+        grid_lats=cell_lats,
+        grid_lons=cell_lons,
+        wind_u10=np.array([-2.0], dtype=np.float32),   # surface valley wind opposite
+        wind_v10=np.array([0.0], dtype=np.float32),
+        wind_u100=np.array([2.0], dtype=np.float32),   # 100m transport wind aligned!
+        wind_v100=np.array([0.0], dtype=np.float32),
+        cycle_utc=cycle_utc,
+        hotspots_df=hotspots_df,
+        schema_mode="v6_physics_1feat",
+        elevation_m=np.array([300.0], dtype=np.float32),
+    )
+
+    s_day_flat = firms.compute_causal_hotspot_features(**common, blh_m=np.array([600.0]), regional_dem=dem_flat)["hotspot_upwind_frp_200km_48h"][0]
+    s_night_flat = firms.compute_causal_hotspot_features(**common, blh_m=np.array([50.0]), regional_dem=dem_flat)["hotspot_upwind_frp_200km_48h"][0]
+    s_day_ridge = firms.compute_causal_hotspot_features(**common, blh_m=np.array([600.0]), regional_dem=dem_ridge)["hotspot_upwind_frp_200km_48h"][0]
+    s_day_rain = firms.compute_causal_hotspot_features(**common, blh_m=np.array([600.0]), precip_mm=np.array([4.0]), regional_dem=dem_flat)["hotspot_upwind_frp_200km_48h"][0]
+
+    assert s_day_flat > 0.05
+    assert s_day_flat > s_night_flat * 2.0     # Fix 1: nocturnal decoupling for far fires
+    assert s_day_flat > s_day_ridge * 3.0      # Fix 2: DEM ridge barrier blocks smoke
+    assert s_day_flat > s_day_rain * 2.0       # Fix 3: rain washout attenuates smoke
+
+    # Exact parity against dust-prediction-satelite in isolated subprocess (avoids `src` package collision)
+    if SAT_REPO_ROOT.exists():
+        import json as _json
+        import subprocess as _sp
+        import sys as _sys
+
+        code = (
+            "import json, sys, numpy as np, pandas as pd; "
+            f"sys.path.insert(0, {str(SAT_REPO_ROOT)!r}); "
+            "from scripts.enrich_matrix_dem_and_hotspots import RegionalDEMRaster, compute_causal_hotspot_features; "
+            "r = np.full((100, 200), 300.0, dtype=np.float32); r[:, 70:110] = 1800.0; "
+            "dem = RegionalDEMRaster(r, 18.0, 19.0, 97.0, 99.5, 0.0125); "
+            f"hs = pd.DataFrame({hotspots_df.to_dict(orient='list')!r}); "
+            f"df = pd.DataFrame([{{'timestamp': pd.Timestamp({cycle_utc.isoformat()!r}), 'lat': 18.80, 'lon': 99.00, "
+            "'wind_u10': -2.0, 'wind_v10': 0.0, 'wind_u100': 2.0, 'wind_v100': 0.0, "
+            "'blh_m': 600.0, 'elevation_m': 300.0, 'precip_mm': 0.0}]); "
+            "val = float(compute_causal_hotspot_features(df, hs, regional_dem=dem).loc[0, 'hotspot_upwind_frp_200km_48h']); "
+            "print(json.dumps({'val': val}))"
+        )
+        proc = _sp.run([_sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        sat_val = float(_json.loads(proc.stdout.strip().splitlines()[-1])["val"])
+        assert np.isclose(s_day_ridge, sat_val, atol=1e-5)
+
+    # ClearSkyBTDBaselineStore strict causality, persistence & Day/Night separation
+    store_p = tmp_path / "clear_sky_btd_14d.npz"
+    store = ClearSkyBTDBaselineStore(store_p, n_cells=2, window_days=14)
+    t_base = pd.Timestamp("2026-03-01 06:00:00+00:00")  # 13:00 ICT (Day)
+
+    # Day 0: no history -> anomaly == 0.0
+    a0 = store.compute_anomaly(t_base, np.array([-1.0, -2.0]), np.array([1.0, 2.0]), np.array([0.0, 0.0]))
+    assert np.all(a0["btd_15_13_anom_14d"] == 0.0)
+    store.update(t_base, np.array([295.0, 210.0]), np.array([-1.0, -9.0]), np.array([1.0, 9.0]), np.array([0.0, 1.0]), np.array([10.0, 90.0]))
+
+    # Reload from disk on Day 1 (Daytime): cell 0 has baseline -1.0, cell 1 was cloudy (no baseline -> 0.0)
+    store2 = ClearSkyBTDBaselineStore(store_p, n_cells=2, window_days=14)
+    a1 = store2.compute_anomaly(t_base + pd.Timedelta(days=1), np.array([-4.0, -4.0]), np.array([4.0, 4.0]), np.array([0.0, 0.0]))
+    assert np.isclose(a1["btd_15_13_anom_14d"][0], -3.0, atol=1e-2)
+    assert np.isclose(a1["btd_13_11_anom_14d"][0], +3.0, atol=1e-2)
+    assert a1["btd_15_13_anom_14d"][1] == 0.0
+
+    # Nighttime on Day 1: must NOT use daytime baseline!
+    a_night = store2.compute_anomaly(t_base + pd.Timedelta(days=1, hours=12), np.array([-4.0, -4.0]), np.array([4.0, 4.0]), np.array([0.0, 0.0]))
+    assert np.all(a_night["btd_15_13_anom_14d"] == 0.0)

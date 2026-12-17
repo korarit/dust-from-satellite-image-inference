@@ -34,6 +34,7 @@ from src.export.station_outputs import (
     match_stations_to_grid_cells,
     station_preds_to_sid_map,
 )
+from src.features.clear_sky_btd import ClearSkyBTDBaselineStore
 from src.features.pipeline import DYN_FEATURE_COLUMNS, assemble_and_cache_snapshot
 from src.features.ring_buffer import LocalRingBuffer
 from src.geo_constants import TOPO_SOLAR_COLUMNS
@@ -48,7 +49,7 @@ from src.inference.stage2_runner import (
     run_stage2_station_loso,
 )
 from src.ingest.air4thai import history_json_to_dataframe, sync_air4thai_7d
-from src.ingest.firms import load_or_refresh_firms
+from src.ingest.firms import load_or_refresh_firms, load_regional_dem_raster
 from src.ingest.himawari9 import fetch_himawari_snapshot, find_latest_available_cycle
 from src.ingest.openmeteo_ecmwf import extract_ecmwf_hourly_snapshot, fetch_ecmwf_full_bbox
 from src.storage.r2 import R2Storage
@@ -232,6 +233,15 @@ def run_bootstrap(
             master_df["utm_y"].to_numpy(dtype=np.float64) / 1000.0,
         ])
         grid_tree = cKDTree(grid_xy_km)
+        regional_dem = load_regional_dem_raster(master_grid_df=master_df)
+        rt_cfg = p_cfg.get("runtime") or {}
+        btd_store = ClearSkyBTDBaselineStore(
+            store_path=local_cache_dir / "clear_sky_btd_14d.npz",
+            n_cells=len(master_df),
+            window_days=14,
+            day_start_ict=int(rt_cfg.get("day_start_hour", 6)),
+            day_end_ict=int(rt_cfg.get("day_end_hour", 18)),
+        )
 
         n_slots = int(round(hours_back / slot_h))
         slots = [latest_cycle - pd.Timedelta(hours=slot_h * k) for k in range(n_slots, -1, -1)]
@@ -290,6 +300,9 @@ def run_bootstrap(
                     hotspots_df=hotspots_df,
                     grid_xy_km=grid_xy_km,
                     grid_tree=grid_tree,
+                    regional_dem=regional_dem,
+                    btd_store=btd_store,
+                    persist_btd=False,
                 )
                 existing_snaps.append(cycle)
                 added_cnt += 1
@@ -297,6 +310,9 @@ def run_bootstrap(
             except Exception as exc:
                 failed_cnt += 1
                 logger.warning("[%d/%d] Failed bootstrapping slot %s (%s); continuing.", idx, len(slots), cycle.isoformat(), exc)
+
+        if added_cnt > 0:
+            btd_store.save()
 
         logger.info(
             "Bootstrap ring buffer complete: added=%d, cached=%d, missing=%d, failed=%d in %.1fs",

@@ -297,6 +297,15 @@ def extract_ecmwf_hourly_snapshot(
     wdir_rad = np.radians(wdir)
     wind_u10 = np.where(np.isfinite(wspd) & np.isfinite(wdir_rad), -wspd * np.sin(wdir_rad), np.nan).astype(np.float32)
     wind_v10 = np.where(np.isfinite(wspd) & np.isfinite(wdir_rad), -wspd * np.cos(wdir_rad), np.nan).astype(np.float32)
+
+    wspd100 = _qa_clip(_col("wind_speed_100m"), *BOUNDS_WIND_MS)
+    if payload.get("wind_speed_unit") != "ms":
+        wspd100 = (wspd100 / np.float32(3.6)).astype(np.float32)
+    wdir100 = _col("wind_direction_100m")
+    wdir100_rad = np.radians(wdir100)
+    wind_u100 = np.where(np.isfinite(wspd100) & np.isfinite(wdir100_rad), -wspd100 * np.sin(wdir100_rad), np.nan).astype(np.float32)
+    wind_v100 = np.where(np.isfinite(wspd100) & np.isfinite(wdir100_rad), -wspd100 * np.cos(wdir100_rad), np.nan).astype(np.float32)
+
     precip = np.maximum(_col("precipitation"), 0.0).astype(np.float32)
     cloud_pct = np.clip(_col("cloud_cover"), 0.0, 100.0).astype(np.float32)
     blh = _qa_clip(_col("boundary_layer_height"), *BOUNDS_BLH_M)
@@ -314,6 +323,10 @@ def extract_ecmwf_hourly_snapshot(
         "wind_dir_10m_deg": wdir.astype(np.float32),
         "wind_u10": wind_u10,
         "wind_v10": wind_v10,
+        "wind_speed_100m": wspd100,
+        "wind_dir_100m_deg": wdir100.astype(np.float32),
+        "wind_u100": wind_u100,
+        "wind_v100": wind_v100,
         "precip_mm": precip,
         "cloud_cover_pct": cloud_pct,
         "blh_m": blh,
