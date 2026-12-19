@@ -7,7 +7,7 @@ intra_op_threads: 4
 inter_op_threads: 1
 quantize_scale: 10.0
 
-# Stage-1 Prod-4 models matching exported onnx_v4 bundles under models/onnx/<suite_subdir>/<pipeline>/<exp_dir>/
+# Stage-1 Prod-4 models matching exported onnx_v6 bundles under models/onnx/<suite_subdir>/<pipeline>/<exp_dir>/
 models:
   - name: "ir_pinball"
     suite_subdir: "dl_v2"
@@ -16,7 +16,7 @@ models:
     has_quantiles: true
     weight: 0.30
     enabled: true
-    oot_mae_ref: 6.250
+    oot_mae_ref: 5.863
     cqr:
       day: { c_low: 0.0, c_high: 0.0 }
       night: { c_low: 0.0, c_high: 0.0 }
@@ -28,7 +28,7 @@ models:
     has_quantiles: false
     weight: 0.25
     enabled: true
-    oot_mae_ref: 6.240
+    oot_mae_ref: 5.832
 
   - name: "temporal_ir_net"
     suite_subdir: "day_night_dl"
@@ -37,7 +37,7 @@ models:
     has_quantiles: false
     weight: 0.15
     enabled: true
-    oot_mae_ref: 6.207
+    oot_mae_ref: 5.868
 
   - name: "st_sat_gnn"
     suite_subdir: "dl_v2"
@@ -46,7 +46,7 @@ models:
     has_quantiles: true
     weight: 0.30
     enabled: true
-    oot_mae_ref: 6.165
+    oot_mae_ref: 5.796
     cqr:
       day: { c_low: 0.0, c_high: 0.0 }
       night: { c_low: 0.0, c_high: 0.0 }
@@ -76,8 +76,8 @@ stage2:
   min_excl_km_eval: 3.0
   max_lag_hours: 6.0
   batch_size: 1024
-  oot_mae_ref: 4.345
+  oot_mae_ref: 3.787
   cqr:
     target_coverage: 0.80
-    day: { c_low: 1.3408, c_high: 3.2937 }
-    night: { c_low: 1.1315, c_high: 3.2027 }
+    day: { c_low: 0.4882, c_high: 1.8686 }
+    night: { c_low: 0.3673, c_high: 0.9584 }

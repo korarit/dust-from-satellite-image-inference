@@ -58,7 +58,7 @@ air4thai:
   request_delay_sec: 0.15
 
 firms:
-  schema_mode: "v4_3feat"
+  schema_mode: "v6_physics_1feat"
   bbox: [95.0, 4.5, 108.0, 23.0]
   lookback_days: 3
   cache_ttl_hours: 3.0
